@@ -11,10 +11,7 @@ use agent::{NativeAgentServer, NoModelConfiguredError, ThreadStore};
 use agent_client_protocol::{schema::ProtocolVersion, v2::schema as acp_v2};
 #[cfg(test)]
 use agent_servers::AgentServerDelegate;
-use agent_servers::{
-    ANTIGRAVITY_OAUTH_PERSONAL_METHOD_ID, ANTIGRAVITY_TERMINAL_LOGIN_METHOD_ID, AgentServer,
-    GEMINI_TERMINAL_AUTH_METHOD_ID,
-};
+use agent_servers::{AgentServer, GEMINI_TERMINAL_AUTH_METHOD_ID};
 use agent_settings::{AgentProfileId, AgentSettings};
 use anyhow::{Context as _, Result, anyhow};
 #[cfg(feature = "audio")]
@@ -2659,7 +2656,6 @@ impl ConversationView {
         let message = ProtocolErrorInfo::from_error(&error)
             .map(|info| info.message.to_owned())
             .unwrap_or_else(|| error.to_string());
-        let is_remote = self.project.read(cx).is_via_remote_server();
         if let Some(ConnectedServerState {
             auth_state:
                 AuthState::Unauthenticated {
@@ -2671,18 +2667,8 @@ impl ConversationView {
         }) = self.as_connected_mut()
         {
             pending_auth_method.take();
-            let has_terminal_login = connection
-                .auth_methods()
-                .iter()
-                .any(|method| method.method_id().0.as_ref() == ANTIGRAVITY_TERMINAL_LOGIN_METHOD_ID);
-            let mut text = format!("Sign-in did not complete: {message}");
-            if is_remote && has_terminal_login {
-                text.push_str(
-                    "\n\nOver SSH or without a browser? Use **Log in from the terminal** instead.",
-                );
-            }
             *description = Some(agent_error_markdown(
-                text.into(),
+                format!("Sign-in did not complete: {message}").into(),
                 connection.protocol_version(),
                 cx,
             ));
@@ -2976,21 +2962,6 @@ impl ConversationView {
         let show_fallback_description =
             auth_methods.len() > 1 && description.is_none() && pending_auth_method.is_none();
 
-        let is_remote = self.project.read(cx).is_via_remote_server();
-        let preferred_auth_index = if is_remote {
-            auth_methods.iter().position(|method| {
-                method.method_id().0.as_ref() == ANTIGRAVITY_TERMINAL_LOGIN_METHOD_ID
-            })
-        } else {
-            None
-        }
-        .or_else(|| {
-            auth_methods.iter().position(|method| {
-                method.method_id().0.as_ref() == ANTIGRAVITY_OAUTH_PERSONAL_METHOD_ID
-            })
-        })
-        .unwrap_or(0);
-
         let auth_buttons = || {
             h_flex().justify_end().flex_wrap().gap_1().children(
                 auth_methods.iter().enumerate().rev().map(|(ix, method)| {
@@ -3000,7 +2971,7 @@ impl ConversationView {
                     Button::new(method_id.0.clone(), name)
                         .label_size(LabelSize::Small)
                         .map(|this| {
-                            if ix == preferred_auth_index {
+                            if ix == 0 {
                                 this.style(ButtonStyle::Tinted(TintColor::Accent))
                             } else {
                                 this.style(ButtonStyle::Outlined)

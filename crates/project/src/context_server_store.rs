@@ -29,7 +29,6 @@ use util::{ResultExt as _, rel_path::RelPath};
 use crate::{
     DisableAiSettings, Project,
     project_settings::{ContextServerSettings, OAuthClientSettings, ProjectSettings},
-    trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
 };
 
@@ -302,9 +301,6 @@ struct ContextServerSettingsEntry {
 pub struct ContextServerStore {
     state: ContextServerStoreState,
     context_server_settings: HashMap<Arc<str>, ContextServerSettingsEntry>,
-    antigravity_mcp_settings: HashMap<Arc<str>, ContextServerSettingsEntry>,
-    antigravity_mcp_task: Option<Task<()>>,
-    maintain_server_loop: bool,
     servers: HashMap<ContextServerId, ContextServerState>,
     server_ids: Vec<ContextServerId>,
     worktree_store: Entity<WorktreeStore>,
@@ -459,11 +455,7 @@ impl ContextServerStore {
             let ai_was_disabled = this.ai_disabled;
             this.ai_disabled = ai_disabled;
 
-            let settings = Self::resolve_all_context_server_settings(
-                &this.worktree_store,
-                &this.antigravity_mcp_settings,
-                cx,
-            );
+            let settings = Self::resolve_all_context_server_settings(&this.worktree_store, cx);
             let settings_changed = this.context_server_settings != settings;
 
             if settings_changed {
@@ -498,53 +490,18 @@ impl ContextServerStore {
                         | WorktreeStoreEvent::WorktreeRemoved(_, _)
                 ) && !DisableAiSettings::get_global(cx).disable_ai
                 {
-                    this.context_server_settings = Self::resolve_all_context_server_settings(
-                        &this.worktree_store,
-                        &this.antigravity_mcp_settings,
-                        cx,
-                    );
-                    cx.spawn(async move |this, cx| {
-                        this.update(cx, |this, cx| {
-                            this.refresh_antigravity_mcp_servers(cx);
-                        })
-                        .ok();
-                    })
-                    .detach();
+                    this.context_server_settings =
+                        Self::resolve_all_context_server_settings(&this.worktree_store, cx);
                     this.available_context_servers_changed(cx);
                 }
             }));
-            if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
-                subscriptions.push(cx.subscribe(&trusted_worktrees, |_this, _, event, cx| {
-                    if matches!(
-                        event,
-                        TrustedWorktreesEvent::Trusted(..) | TrustedWorktreesEvent::Restricted(..)
-                    ) && !DisableAiSettings::get_global(cx).disable_ai
-                    {
-                        cx.spawn(async move |this, cx| {
-                            this.update(cx, |this, cx| {
-                                this.refresh_antigravity_mcp_servers(cx);
-                            })
-                            .ok();
-                        })
-                        .detach();
-                    }
-                }));
-            }
         }
 
         let ai_disabled = DisableAiSettings::get_global(cx).disable_ai;
-        let antigravity_mcp_settings = HashMap::default();
         let mut this = Self {
             state,
             _subscriptions: subscriptions,
-            context_server_settings: Self::resolve_all_context_server_settings(
-                &worktree_store,
-                &antigravity_mcp_settings,
-                cx,
-            ),
-            antigravity_mcp_settings,
-            antigravity_mcp_task: None,
-            maintain_server_loop,
+            context_server_settings: Self::resolve_all_context_server_settings(&worktree_store, cx),
             worktree_store,
             project: weak_project,
             registry,
@@ -557,7 +514,6 @@ impl ContextServerStore {
             server_working_directories: HashMap::default(),
         };
         if maintain_server_loop && !DisableAiSettings::get_global(cx).disable_ai {
-            this.refresh_antigravity_mcp_servers(cx);
             this.available_context_servers_changed(cx);
         }
         this
@@ -1198,7 +1154,6 @@ impl ContextServerStore {
     /// worktrees or when joining via collab, only user settings apply.
     fn resolve_all_context_server_settings(
         worktree_store: &Entity<WorktreeStore>,
-        antigravity_mcp_settings: &HashMap<Arc<str>, ContextServerSettingsEntry>,
         cx: &App,
     ) -> HashMap<Arc<str>, ContextServerSettingsEntry> {
         let mut merged = HashMap::default();
@@ -1217,11 +1172,6 @@ impl ContextServerStore {
                     },
                 );
             }
-            if !worktree_store.is_via_collab() {
-                for (id, entry) in antigravity_mcp_settings {
-                    merged.entry(id.clone()).or_insert_with(|| entry.clone());
-                }
-            }
             return merged;
         }
         for worktree in visible_worktrees {
@@ -1239,104 +1189,7 @@ impl ContextServerStore {
                     });
             }
         }
-        for (id, entry) in antigravity_mcp_settings {
-            merged.entry(id.clone()).or_insert_with(|| entry.clone());
-        }
         merged
-    }
-
-    fn refresh_antigravity_mcp_servers(&mut self, cx: &mut Context<Self>) {
-        if self.worktree_store.read(cx).is_via_collab() {
-            return;
-        }
-        let Some(fs) = self.worktree_store.read(cx).fs() else {
-            return;
-        };
-
-        let mut candidate_paths: Vec<(Option<WorktreeId>, PathBuf)> = Vec::new();
-        let trusted_worktrees = TrustedWorktrees::try_get_global(cx);
-        let visible_worktrees = self
-            .worktree_store
-            .read(cx)
-            .visible_worktrees(cx)
-            .collect::<Vec<_>>();
-
-        for worktree in visible_worktrees {
-            let worktree_id = worktree.read(cx).id();
-            let is_trusted = trusted_worktrees.as_ref().is_none_or(|trusted_worktrees| {
-                trusted_worktrees.update(cx, |trusted_worktrees, cx| {
-                    trusted_worktrees.can_trust(&self.worktree_store, worktree_id, cx)
-                })
-            });
-            if !is_trusted {
-                continue;
-            }
-            let Some(local) = worktree.read(cx).as_local() else {
-                continue;
-            };
-            let abs_path = local.abs_path();
-            for dir_name in [".agents", ".agent", "_agents", "_agent"] {
-                candidate_paths.push((
-                    Some(worktree_id),
-                    abs_path.join(dir_name).join("mcp_config.json"),
-                ));
-            }
-        }
-
-        candidate_paths.push((
-            None,
-            paths::home_dir()
-                .join(".gemini")
-                .join("config")
-                .join("mcp_config.json"),
-        ));
-
-        self.antigravity_mcp_task = Some(cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut entries = HashMap::default();
-                    for (worktree_id, path) in candidate_paths {
-                        let Ok(raw) = fs.load(&path).await else {
-                            continue;
-                        };
-                        match parse_antigravity_mcp_config(&raw, worktree_id) {
-                            Ok(servers) => {
-                                for (id, entry) in servers {
-                                    entries.entry(id).or_insert(entry);
-                                }
-                            }
-                            Err(err) => {
-                                log::warn!(
-                                    "Failed to parse Antigravity MCP config at {}: {err:#}",
-                                    path.display()
-                                );
-                            }
-                        }
-                    }
-                    entries
-                })
-                .await;
-
-            this.update(cx, |this, cx| {
-                if this.antigravity_mcp_settings == loaded {
-                    return;
-                }
-                this.antigravity_mcp_settings = loaded;
-                let merged = Self::resolve_all_context_server_settings(
-                    &this.worktree_store,
-                    &this.antigravity_mcp_settings,
-                    cx,
-                );
-                if this.context_server_settings != merged {
-                    this.context_server_settings = merged;
-                    if this.maintain_server_loop && !this.ai_disabled {
-                        this.available_context_servers_changed(cx);
-                    }
-                }
-            })
-            .ok();
-        }));
     }
 
     fn create_oauth_token_provider(
@@ -2220,145 +2073,5 @@ async fn resolve_auth_required(
                 error: format!("OAuth discovery failed: {discovery_err}").into(),
             }
         }
-    }
-}
-
-fn parse_antigravity_mcp_config(
-    raw: &str,
-    worktree_id: Option<WorktreeId>,
-) -> Result<Vec<(Arc<str>, ContextServerSettingsEntry)>> {
-    #[derive(serde::Deserialize)]
-    struct AntigravityMcpConfig {
-        #[serde(rename = "mcpServers", default)]
-        mcp_servers: HashMap<String, AntigravityMcpServer>,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct AntigravityMcpServer {
-        command: Option<String>,
-        #[serde(default)]
-        args: Vec<String>,
-        env: Option<HashMap<String, String>>,
-        #[serde(alias = "serverUrl")]
-        url: Option<String>,
-        #[serde(default)]
-        headers: HashMap<String, String>,
-        #[serde(default)]
-        disabled: bool,
-        timeout: Option<u64>,
-    }
-
-    let config: AntigravityMcpConfig =
-        serde_json::from_str(raw).context("invalid Antigravity mcp_config.json")?;
-    let mut entries = Vec::with_capacity(config.mcp_servers.len());
-    for (name, server) in config.mcp_servers {
-        let settings = if let Some(command) = server.command {
-            ContextServerSettings::Stdio {
-                enabled: !server.disabled,
-                remote: false,
-                command: ContextServerCommand {
-                    path: command.into(),
-                    args: server.args,
-                    env: server.env,
-                    timeout: server.timeout,
-                },
-            }
-        } else if let Some(url) = server.url {
-            ContextServerSettings::Http {
-                enabled: !server.disabled,
-                url,
-                headers: server.headers,
-                timeout: server.timeout,
-                oauth: None,
-            }
-        } else {
-            log::debug!("Skipping Antigravity MCP server '{name}' without command or url");
-            continue;
-        };
-        entries.push((
-            Arc::<str>::from(name),
-            ContextServerSettingsEntry {
-                worktree_id,
-                settings,
-            },
-        ));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(entries)
-}
-
-#[cfg(test)]
-mod antigravity_mcp_tests {
-    use super::*;
-
-    #[test]
-    fn parses_stdio_http_and_disabled_antigravity_mcp_servers() {
-        let raw = r#"{
-            "mcpServers": {
-                "local-tool": {
-                    "command": "npx",
-                    "args": ["-y", "example-mcp"],
-                    "env": { "API_TOKEN": "abc" }
-                },
-                "remote-tool": {
-                    "serverUrl": "https://example.com/mcp",
-                    "headers": { "Authorization": "Bearer tok" },
-                    "disabled": true,
-                    "timeout": 45
-                },
-                "empty-entry": {}
-            }
-        }"#;
-
-        let parsed = parse_antigravity_mcp_config(raw, None).expect("valid mcp_config.json");
-        assert_eq!(parsed.len(), 2);
-
-        assert_eq!(parsed[0].0.as_ref(), "local-tool");
-        match &parsed[0].1.settings {
-            ContextServerSettings::Stdio {
-                enabled,
-                remote,
-                command,
-            } => {
-                assert!(*enabled);
-                assert!(!*remote);
-                assert_eq!(command.path.to_string_lossy(), "npx");
-                assert_eq!(command.args, vec!["-y", "example-mcp"]);
-                assert_eq!(
-                    command
-                        .env
-                        .as_ref()
-                        .and_then(|env| env.get("API_TOKEN"))
-                        .map(String::as_str),
-                    Some("abc")
-                );
-            }
-            other => panic!("expected stdio server, got {other:?}"),
-        }
-
-        assert_eq!(parsed[1].0.as_ref(), "remote-tool");
-        match &parsed[1].1.settings {
-            ContextServerSettings::Http {
-                enabled,
-                url,
-                headers,
-                timeout,
-                ..
-            } => {
-                assert!(!*enabled);
-                assert_eq!(url, "https://example.com/mcp");
-                assert_eq!(
-                    headers.get("Authorization").map(String::as_str),
-                    Some("Bearer tok")
-                );
-                assert_eq!(*timeout, Some(45));
-            }
-            other => panic!("expected http server, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_invalid_antigravity_mcp_json() {
-        assert!(parse_antigravity_mcp_config("{not json", None).is_err());
     }
 }

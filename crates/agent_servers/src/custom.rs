@@ -2,79 +2,22 @@ use crate::{AgentServer, AgentServerDelegate, load_proxy_env};
 use acp_thread::AgentConnection;
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Context as _, Result};
-use collections::{HashMap, HashSet};
+use collections::HashSet;
 use fs::Fs;
 use gpui::{App, AppContext as _, Entity, Task};
 use language_model::{ApiKey, EnvVar, GOOGLE_AI_API_URL};
 use project::{
     Project,
-    agent_server_store::{AgentId, AllAgentServersSettings, CustomAgentServerSettings},
+    agent_server_store::{AgentId, AllAgentServersSettings},
 };
 use settings::{AgentConfigOptionValue, SettingsStore, update_settings_file};
 use std::{rc::Rc, sync::Arc};
 use ui::IconName;
 
 pub const GEMINI_ID: &str = "gemini";
-pub const ANTIGRAVITY_ID: &str = "antigravity-acp";
-pub const ANTIGRAVITY_OAUTH_PERSONAL_METHOD_ID: &str = "oauth-personal";
-pub const ANTIGRAVITY_TERMINAL_LOGIN_METHOD_ID: &str = "terminal-login";
 pub const CLAUDE_AGENT_ID: &str = "claude-acp";
 pub const CODEX_ID: &str = "codex-acp";
 pub const CURSOR_ID: &str = "cursor";
-
-pub fn is_antigravity_agent_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case(ANTIGRAVITY_ID)
-        || name.eq_ignore_ascii_case("antigravity acp server")
-        || name.eq_ignore_ascii_case("antigravity")
-}
-
-fn is_antigravity_settings(agent_id: &AgentId, settings: Option<&CustomAgentServerSettings>) -> bool {
-    if is_antigravity_agent_name(agent_id.as_ref()) {
-        return true;
-    }
-    matches!(
-        settings,
-        Some(CustomAgentServerSettings::Custom { command, .. })
-            if command
-                .path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
-    )
-}
-
-fn env_flag_enabled(env: &HashMap<String, String>, key: &str) -> bool {
-    env.get(key).is_some_and(|value| {
-        let trimmed = value.trim();
-        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-    })
-}
-
-fn antigravity_extra_args(
-    agent_id: &AgentId,
-    settings: Option<&CustomAgentServerSettings>,
-) -> Vec<String> {
-    if !is_antigravity_settings(agent_id, settings) {
-        return Vec::new();
-    }
-    let Some(settings) = settings else {
-        return Vec::new();
-    };
-    let (existing_args, env) = match settings {
-        CustomAgentServerSettings::Custom { command, .. } => {
-            (command.args.as_slice(), command.env.as_ref())
-        }
-        CustomAgentServerSettings::Registry { env, .. } => (&[][..], Some(env)),
-    };
-    let mut extra_args = Vec::new();
-    if let Some(env) = env
-        && env_flag_enabled(env, "AGY_SANDBOX")
-        && !existing_args.iter().any(|arg| arg == "--sandbox")
-    {
-        extra_args.push("--sandbox".to_owned());
-    }
-    extra_args
-}
 
 /// A generic agent server implementation for custom user-defined agents
 pub struct CustomAgentServer {
@@ -278,15 +221,6 @@ impl AgentServer for CustomAgentServer {
                 .unwrap_or_default()
         });
 
-        let agent_settings = cx.read_global(|settings: &SettingsStore, _| {
-            settings
-                .get::<AllAgentServersSettings>(None)
-                .get(self.agent_id().as_ref())
-                .cloned()
-        });
-        let extra_args = antigravity_extra_args(&agent_id, agent_settings.as_ref());
-        let is_antigravity = is_antigravity_settings(&agent_id, agent_settings.as_ref());
-
         if is_registry_agent {
             if let Some(registry_store) = project::AgentRegistryStore::try_global(cx) {
                 registry_store.update(cx, |store, cx| store.refresh_if_stale(cx));
@@ -296,9 +230,6 @@ impl AgentServer for CustomAgentServer {
         let mut extra_env = load_proxy_env(cx);
         if delegate.store.read(cx).no_browser() {
             extra_env.insert("NO_BROWSER".to_owned(), "1".to_owned());
-        }
-        if is_antigravity {
-            extra_env.insert("SURFACE".to_owned(), "zed".to_owned());
         }
         if is_registry_agent {
             match agent_id.as_ref() {
@@ -337,7 +268,7 @@ impl AgentServer for CustomAgentServer {
                     if let Some(loading_status_tx) = delegate.loading_status {
                         agent.set_loading_status_tx(loading_status_tx);
                     }
-                    anyhow::Ok(agent.get_command(extra_args, extra_env, &mut cx.to_async()))
+                    anyhow::Ok(agent.get_command(vec![], extra_env, &mut cx.to_async()))
                 })??
                 .await?;
             let connection = crate::acp::connect(
@@ -502,75 +433,5 @@ mod tests {
         cx.update(|cx| {
             assert!(is_registry_agent("agent-from-settings", cx));
         });
-    }
-
-    #[test]
-    fn test_is_antigravity_agent_name() {
-        assert!(is_antigravity_agent_name(ANTIGRAVITY_ID));
-        assert!(is_antigravity_agent_name("Antigravity ACP Server"));
-        assert!(is_antigravity_agent_name("antigravity"));
-        assert!(!is_antigravity_agent_name("gemini"));
-        assert!(!is_antigravity_agent_name("claude-acp"));
-    }
-
-    #[test]
-    fn test_antigravity_extra_args_sandbox() {
-        let mut env = HashMap::default();
-        env.insert("AGY_SANDBOX".to_owned(), "1".to_owned());
-        let registry_settings = project::agent_server_store::CustomAgentServerSettings::Registry {
-            env,
-            default_mode: None,
-            default_config_options: HashMap::default(),
-            favorite_config_option_values: HashMap::default(),
-        };
-        assert_eq!(
-            antigravity_extra_args(&AgentId::new(ANTIGRAVITY_ID), Some(&registry_settings)),
-            vec!["--sandbox".to_owned()]
-        );
-        assert!(
-            antigravity_extra_args(&AgentId::new("other-agent"), Some(&registry_settings))
-                .is_empty()
-        );
-
-        let custom_with_existing_sandbox =
-            project::agent_server_store::CustomAgentServerSettings::Custom {
-                command: project::agent_server_store::AgentServerCommand {
-                    path: "agy".into(),
-                    args: vec!["acp".to_owned(), "--sandbox".to_owned()],
-                    env: Some(HashMap::from_iter([(
-                        "AGY_SANDBOX".to_owned(),
-                        "true".to_owned(),
-                    )])),
-                },
-                default_mode: None,
-                default_config_options: HashMap::default(),
-                favorite_config_option_values: HashMap::default(),
-            };
-        assert!(
-            antigravity_extra_args(
-                &AgentId::new("my-agy"),
-                Some(&custom_with_existing_sandbox)
-            )
-            .is_empty()
-        );
-
-        let custom_without_sandbox =
-            project::agent_server_store::CustomAgentServerSettings::Custom {
-                command: project::agent_server_store::AgentServerCommand {
-                    path: "/usr/local/bin/agy".into(),
-                    args: vec!["acp".to_owned()],
-                    env: Some(HashMap::from_iter([(
-                        "AGY_SANDBOX".to_owned(),
-                        "true".to_owned(),
-                    )])),
-                },
-                default_mode: None,
-                default_config_options: HashMap::default(),
-                favorite_config_option_values: HashMap::default(),
-            };
-        assert_eq!(
-            antigravity_extra_args(&AgentId::new("my-agy"), Some(&custom_without_sandbox)),
-            vec!["--sandbox".to_owned()]
-        );
     }
 }

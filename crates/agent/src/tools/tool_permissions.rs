@@ -3,7 +3,9 @@ use crate::{
     decide_permission_for_path, path_matches_always_confirm,
 };
 use agent_client_protocol::v2::schema as acp;
-use agent_skills::{canonicalize_with_ancestors, is_agents_skills_path};
+use agent_skills::{
+    canonical_global_skills_dir, canonicalize_with_ancestors, is_agents_skills_path,
+};
 use anyhow::{Result, anyhow};
 use fs::Fs;
 use gpui::{App, Entity, Task, WeakEntity};
@@ -145,7 +147,7 @@ pub async fn sensitive_settings_kind(
             break;
         }
 
-        for canonical_skills_dir in agent_skills::canonical_global_skills_dirs(fs).await {
+        if let Some(canonical_skills_dir) = canonical_global_skills_dir(fs).await {
             if canonical_path.starts_with(&canonical_skills_dir) {
                 return Some(SensitiveSettingsKind::AgentSkills);
             }

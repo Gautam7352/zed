@@ -29,9 +29,7 @@ use util::ResultExt as _;
 pub const DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES: u64 = 16 * 1024;
 
 pub use crate::agent_profile::*;
-pub use crate::user_agents_md::{
-    UserAgentsMd, UserAgentsMdState, init as init_user_agents_md, should_auto_include_rule_markdown,
-};
+pub use crate::user_agents_md::{UserAgentsMd, UserAgentsMdState, init as init_user_agents_md};
 
 pub const SUMMARIZE_THREAD_PROMPT: &str = include_str!("prompts/summarize_thread_prompt.txt");
 pub const SUMMARIZE_THREAD_DETAILED_PROMPT: &str =

@@ -3,7 +3,7 @@
 //! the machine the skills are on: locally, or on the remote server for a
 //! remote project.
 
-use crate::{SKILL_FILE_NAME, global_skills_dir, global_skills_dirs};
+use crate::{SKILL_FILE_NAME, global_skills_dir};
 use anyhow::{Context as _, Result};
 use fs::Fs;
 use std::path::{Component, Path, PathBuf};
@@ -57,43 +57,29 @@ pub async fn canonical_global_skills_dir(fs: &dyn Fs) -> Option<PathBuf> {
     canonicalize_with_ancestors(&global_skills_dir(), fs).await
 }
 
-/// Returns the canonicalized paths for all supported global skills directories
-/// (`~/.agents/skills` and `~/.gemini/config/skills`).
-pub async fn canonical_global_skills_dirs(fs: &dyn Fs) -> Vec<PathBuf> {
-    let mut canonical = Vec::new();
-    for skills_dir in global_skills_dirs() {
-        if let Some(path) = canonicalize_with_ancestors(&skills_dir, fs).await {
-            canonical.push(path);
-        }
-    }
-    canonical
-}
-
-/// If `path` names a global skills directory (`~/.agents/skills` or
-/// `~/.gemini/config/skills`) or one of its descendants, return the
+/// If `path` names `~/.agents/skills` or one of its descendants, return the
 /// canonicalized absolute path. Returns `None` for any path that resolves
-/// outside the global skills trees, for relative paths that don't start with
-/// `~`, or if the matching skills directory can't be canonicalized (fail closed
+/// outside the global skills tree, for relative paths that don't start with
+/// `~`, or if the skills directory itself can't be canonicalized (fail closed
 /// — better to refuse access than to compare against a non-canonical path).
 ///
 /// This is the gate that lets `read_file` / `list_directory` reach into the
-/// global skills directories — which live outside any worktree — without
+/// global skills directory — which lives outside any worktree — without
 /// also opening up arbitrary external paths.
-async fn resolve_global_skill_path(path: &Path, fs: &dyn Fs) -> Option<(PathBuf, PathBuf)> {
-    let (skills_dir, normalized_path) = resolve_lexical_global_skill_path(path)?;
+async fn resolve_global_skill_path(path: &Path, fs: &dyn Fs) -> Option<PathBuf> {
+    let normalized_path = resolve_lexical_global_skill_path(path)?;
 
     // Canonicalize both sides so symlinks can't sneak the path out of the
     // skills tree (and so different but equivalent path representations
     // match). The lexical check above intentionally runs first, so a
-    // symlinked skills root can't broaden the allowlist to every
+    // symlinked `~/.agents/skills` root can't broaden the allowlist to every
     // path under the symlink target. A linked immediate skill directory is
     // allowed separately, but only for paths that stay under that skill target.
     let canonical_path = fs.canonicalize(&normalized_path).await.ok()?;
-    let canonical_skills_dir = canonicalize_with_ancestors(&skills_dir, fs).await?;
+    let canonical_skills_dir = canonical_global_skills_dir(fs).await?;
 
     if canonical_path.starts_with(&canonical_skills_dir)
         || is_in_linked_global_skill_dir(
-            &skills_dir,
             &normalized_path,
             &canonical_path,
             &canonical_skills_dir,
@@ -101,20 +87,19 @@ async fn resolve_global_skill_path(path: &Path, fs: &dyn Fs) -> Option<(PathBuf,
         )
         .await
     {
-        Some((canonical_path, canonical_skills_dir))
+        Some(canonical_path)
     } else {
         None
     }
 }
 
 async fn is_in_linked_global_skill_dir(
-    raw_skills_dir: &Path,
     path: &Path,
     canonical_path: &Path,
     canonical_skills_dir: &Path,
     fs: &dyn Fs,
 ) -> bool {
-    let skills_dir = normalize_path(raw_skills_dir);
+    let skills_dir = normalize_path(&global_skills_dir());
     let Ok(relative_path) = path.strip_prefix(&skills_dir) else {
         return false;
     };
@@ -161,53 +146,50 @@ fn expand_and_normalize_absolute_path(path: &Path) -> Option<PathBuf> {
     normalized_path.is_absolute().then_some(normalized_path)
 }
 
-fn resolve_lexical_global_skill_path(path: &Path) -> Option<(PathBuf, PathBuf)> {
+fn resolve_lexical_global_skill_path(path: &Path) -> Option<PathBuf> {
     let normalized_path = expand_and_normalize_absolute_path(path)?;
-    for skills_dir in global_skills_dirs() {
-        let normalized_skills_dir = normalize_path(&skills_dir);
-        if normalized_path.starts_with(&normalized_skills_dir) {
-            return Some((skills_dir, normalized_path));
-        }
-    }
-    None
+    let normalized_skills_dir = normalize_path(&global_skills_dir());
+
+    normalized_path
+        .starts_with(&normalized_skills_dir)
+        .then_some(normalized_path)
 }
 
-/// If `path` names a global skills directory (`~/.agents/skills` or
-/// `~/.gemini/config/skills`) or one of its descendants, return a
+/// If `path` names `~/.agents/skills` or one of its descendants, return a
 /// canonical absolute path for it. Unlike [`resolve_global_skill_path`], the
 /// target path may or may not exist on disk yet — the caller decides whether
 /// to read, write, or create it. Returns `None` for any other path, including
 /// siblings of the global skills tree or paths that would escape it with `..`
 /// or symlinks.
-async fn resolve_creatable_global_skill_path(path: &Path, fs: &dyn Fs) -> Option<(PathBuf, PathBuf)> {
-    let (skills_dir, normalized_path) = resolve_lexical_global_skill_path(path)?;
+async fn resolve_creatable_global_skill_path(path: &Path, fs: &dyn Fs) -> Option<PathBuf> {
+    let normalized_path = resolve_lexical_global_skill_path(path)?;
     let canonical_path = canonicalize_with_ancestors(&normalized_path, fs).await?;
-    let canonical_skills_dir = canonicalize_with_ancestors(&skills_dir, fs).await?;
+    let canonical_skills_dir = canonical_global_skills_dir(fs).await?;
 
     if canonical_path.starts_with(&canonical_skills_dir) {
-        Some((canonical_path, canonical_skills_dir))
+        Some(canonical_path)
     } else {
         None
     }
 }
 
-/// A path [`locate_global_skill_path`] found to be part of a global skills
+/// A path [`locate_global_skill_path`] found to be part of the global skills
 /// directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalSkillPath {
     /// The canonical absolute path.
     pub path: PathBuf,
-    /// Whether this is a global skills directory itself, which destructive tools
+    /// Whether this is `~/.agents/skills` itself, which destructive tools
     /// refuse to act on.
     pub is_skills_dir: bool,
     /// Whether the path is in a skill directory that links elsewhere, so on
-    /// disk it's outside the global skills directory. Tools read these, but
-    /// don't copy, move, or delete them.
+    /// disk it's outside `~/.agents/skills`. Tools read these, but don't
+    /// copy, move, or delete them.
     pub is_linked: bool,
 }
 
 impl GlobalSkillPath {
-    /// The path, if it's strictly inside a global skills directory on disk.
+    /// The path, if it's strictly inside `~/.agents/skills` on disk.
     pub fn into_descendant(self) -> Option<PathBuf> {
         (!self.is_skills_dir && !self.is_linked).then_some(self.path)
     }
@@ -220,11 +202,12 @@ pub async fn locate_global_skill_path(
     fs: &dyn Fs,
     may_not_exist: bool,
 ) -> Option<GlobalSkillPath> {
-    let (path, canonical_skills_dir) = if may_not_exist {
+    let path = if may_not_exist {
         resolve_creatable_global_skill_path(path, fs).await?
     } else {
         resolve_global_skill_path(path, fs).await?
     };
+    let canonical_skills_dir = canonical_global_skills_dir(fs).await?;
     Some(GlobalSkillPath {
         is_skills_dir: path == canonical_skills_dir,
         is_linked: !path.starts_with(&canonical_skills_dir),
@@ -428,7 +411,7 @@ mod tests {
             .join("my-skill");
         let expected_path = global_skills_dir().join("my-skill");
 
-        let (resolved, _) = resolve_creatable_global_skill_path(&input_path, fs.as_ref())
+        let resolved = resolve_creatable_global_skill_path(&input_path, fs.as_ref())
             .await
             .expect("global skill path should resolve");
 
@@ -452,36 +435,9 @@ mod tests {
             .join("skills")
             .join("my-skill")
             .join("SKILL.md");
-        let (resolved, _) = resolve_global_skill_path(&input_path, fs.as_ref())
+        let resolved = resolve_global_skill_path(&input_path, fs.as_ref())
             .await
             .expect("global skill file should resolve");
-
-        assert_eq!(resolved, skill_file);
-    }
-
-    #[gpui::test]
-    async fn test_resolve_antigravity_global_skill_path(cx: &mut TestAppContext) {
-        let fs = FakeFs::new(cx.executor());
-        let skill_file = crate::antigravity_global_skills_dir()
-            .join("agy-skill")
-            .join("SKILL.md");
-        fs.insert_tree(
-            skill_file
-                .parent()
-                .expect("skill file should have a parent"),
-            json!({ "SKILL.md": "---\nname: agy-skill\ndescription: test\n---" }),
-        )
-        .await;
-
-        let input_path = PathBuf::from("~")
-            .join(".gemini")
-            .join("config")
-            .join("skills")
-            .join("agy-skill")
-            .join("SKILL.md");
-        let (resolved, _) = resolve_global_skill_path(&input_path, fs.as_ref())
-            .await
-            .expect("antigravity global skill file should resolve");
 
         assert_eq!(resolved, skill_file);
     }
@@ -514,7 +470,7 @@ mod tests {
             .join("my-skill")
             .join("references")
             .join("guide.md");
-        let (resolved, _) = resolve_global_skill_path(&input_path, fs.as_ref())
+        let resolved = resolve_global_skill_path(&input_path, fs.as_ref())
             .await
             .expect("symlinked global skill resource should resolve");
 
