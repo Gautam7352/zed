@@ -914,6 +914,83 @@ impl ConversationView {
         self.as_connected()?.connection.auth_status()
     }
 
+    pub(crate) fn start_terminal_auth_if_available(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return false;
+        };
+        let Some(connected) = self.as_connected() else {
+            return false;
+        };
+        let connection = connected.connection.clone();
+        let method = connection
+            .auth_methods()
+            .iter()
+            .find(|method| {
+                method.method_id().0.as_ref() == agent_servers::ANTIGRAVITY_TERMINAL_LOGIN_METHOD_ID
+            })
+            .or_else(|| {
+                connection.auth_methods().iter().find(|method| {
+                    matches!(method, acp_v2::AuthMethod::Terminal(_))
+                        || method
+                            .meta()
+                            .is_some_and(|meta| meta.contains_key("terminal-auth"))
+                })
+            })
+            .map(|method| method.method_id().clone());
+        let Some(method) = method else {
+            return false;
+        };
+        let Some(login_task) = connection.terminal_auth_task(&method, cx) else {
+            return false;
+        };
+        let project = self.project.clone();
+        let agent_telemetry_id = connection.telemetry_id();
+        self.auth_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                let login = login_task.await?;
+                this.update_in(cx, |_this, window, cx| {
+                    Self::spawn_external_agent_login(
+                        login,
+                        workspace,
+                        project,
+                        method.clone(),
+                        false,
+                        window,
+                        cx,
+                    )
+                })?
+                .await
+            }
+            .await;
+
+            match &result {
+                Ok(_) => telemetry::event!(
+                    "Authenticate Agent Succeeded",
+                    agent = agent_telemetry_id
+                ),
+                Err(_) => telemetry::event!(
+                    "Authenticate Agent Failed",
+                    agent = agent_telemetry_id
+                ),
+            }
+
+            this.update_in(cx, |this, window, cx| {
+                if let Err(err) = result {
+                    this.authentication_failed(err, cx);
+                } else {
+                    this.authentication_succeeded(window, cx);
+                }
+                this.auth_task.take()
+            })
+            .ok();
+        }));
+        true
+    }
+
     pub fn active_thread(&self) -> Option<&Entity<ThreadView>> {
         match &self.server_state {
             ServerState::Connected(connected) => connected.active_view(),
@@ -4060,7 +4137,13 @@ fn native_available_skills(
 }
 
 fn placeholder_text(agent_name: &str, has_commands: bool) -> String {
-    if agent_name == agent::ZED_AGENT_ID.as_ref() {
+    if agent_servers::is_antigravity_agent_name(agent_name) {
+        if has_commands {
+            "Ask Antigravity anything — @ to mention, / for workflows".to_owned()
+        } else {
+            "Ask Antigravity anything — @ to mention".to_owned()
+        }
+    } else if agent_name == agent::ZED_AGENT_ID.as_ref() {
         format!(
             "Message the {}, @ to include context, / for commands",
             agent_name

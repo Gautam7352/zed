@@ -6316,6 +6316,54 @@ mod tests {
         )
         .expect("resolved other");
         assert!(other.is_empty());
+
+        let profile_command = AgentServerCommand {
+            path: "/usr/local/bin/agy".into(),
+            args: vec![
+                "acp".into(),
+                "--process-per-session".into(),
+                "--sandbox".into(),
+                "--gemini-dir".into(),
+                "/data/antigravity_profiles/work".into(),
+                "--app-data-dir".into(),
+                "antigravity-acp".into(),
+            ],
+            env: Some(HashMap::from_iter([(
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(),
+                "1".into(),
+            )])),
+        };
+        let profile_resolved = resolve_antigravity_auth_methods(
+            &AgentId::new("antigravity-acp"),
+            Some("Antigravity ACP Server"),
+            &profile_command,
+            vec![],
+        )
+        .expect("resolved profile auth methods");
+        let profile_terminal_task = meta_terminal_auth_task(
+            &AgentId::new("antigravity-acp"),
+            profile_resolved[1].method_id(),
+            &profile_resolved[1],
+        )
+        .expect("profile terminal auth task");
+        assert_eq!(
+            profile_terminal_task.args,
+            vec![
+                "acp",
+                "--gemini-dir",
+                "/data/antigravity_profiles/work",
+                "--app-data-dir",
+                "antigravity-acp",
+                "--login",
+            ]
+        );
+        assert_eq!(
+            profile_terminal_task
+                .env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 
     #[test]

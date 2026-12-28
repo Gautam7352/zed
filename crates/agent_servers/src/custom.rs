@@ -10,17 +10,43 @@ use project::{
     Project,
     agent_server_store::{AgentId, AllAgentServersSettings, CustomAgentServerSettings},
 };
+use serde::{Deserialize, Serialize};
 use settings::{AgentConfigOptionValue, SettingsStore, update_settings_file};
-use std::{rc::Rc, sync::Arc};
-use ui::IconName;
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
+use ui::{IconName, SharedString};
+use util::ResultExt as _;
 
 pub const GEMINI_ID: &str = "gemini";
 pub const ANTIGRAVITY_ID: &str = "antigravity-acp";
 pub const ANTIGRAVITY_OAUTH_PERSONAL_METHOD_ID: &str = "oauth-personal";
 pub const ANTIGRAVITY_TERMINAL_LOGIN_METHOD_ID: &str = "terminal-login";
+pub const ANTIGRAVITY_DEFAULT_PROFILE_ID: &str = "default";
+pub const ANTIGRAVITY_APP_DATA_DIR_NAME: &str = "antigravity-acp";
+pub const ANTIGRAVITY_PROFILES_DIR_NAME: &str = "antigravity_profiles";
+const ANTIGRAVITY_PROFILES_INDEX_FILE: &str = "profiles.json";
 pub const CLAUDE_AGENT_ID: &str = "claude-acp";
 pub const CODEX_ID: &str = "codex-acp";
 pub const CURSOR_ID: &str = "cursor";
+
+/// Metadata for an isolated Antigravity Google account profile.
+/// OAuth credentials are never stored here; `agy` manages its own token file inside the profile directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityAccountProfile {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityProfilesState {
+    #[serde(default)]
+    pub active_profile_id: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<AntigravityAccountProfile>,
+}
 
 pub fn is_antigravity_agent_name(name: &str) -> bool {
     name.eq_ignore_ascii_case(ANTIGRAVITY_ID)
@@ -28,7 +54,10 @@ pub fn is_antigravity_agent_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("antigravity")
 }
 
-fn is_antigravity_settings(agent_id: &AgentId, settings: Option<&CustomAgentServerSettings>) -> bool {
+pub fn is_antigravity_settings(
+    agent_id: &AgentId,
+    settings: Option<&CustomAgentServerSettings>,
+) -> bool {
     if is_antigravity_agent_name(agent_id.as_ref()) {
         return true;
     }
@@ -43,6 +72,171 @@ fn is_antigravity_settings(agent_id: &AgentId, settings: Option<&CustomAgentServ
     )
 }
 
+pub fn sanitize_antigravity_profile_id(input: &str) -> String {
+    let mut sanitized = String::new();
+    let mut previous_was_dash = false;
+    for character in input.trim().chars() {
+        if character.is_ascii_alphanumeric() {
+            sanitized.push(character.to_ascii_lowercase());
+            previous_was_dash = false;
+        } else if !sanitized.is_empty() && !previous_was_dash {
+            sanitized.push('-');
+            previous_was_dash = true;
+        }
+        if sanitized.len() >= 48 {
+            break;
+        }
+    }
+    while sanitized.ends_with('-') {
+        sanitized.pop();
+    }
+    if sanitized.is_empty() || sanitized == ANTIGRAVITY_DEFAULT_PROFILE_ID {
+        "account".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+pub fn antigravity_profiles_root_dir() -> PathBuf {
+    paths::data_dir().join(ANTIGRAVITY_PROFILES_DIR_NAME)
+}
+
+pub fn antigravity_profile_dir_in(root: &Path, profile_id: &str) -> Option<PathBuf> {
+    if profile_id.is_empty() || profile_id == ANTIGRAVITY_DEFAULT_PROFILE_ID {
+        return None;
+    }
+    if !profile_id
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_')
+    {
+        return None;
+    }
+    Some(root.join(profile_id))
+}
+
+pub fn antigravity_profile_dir(profile_id: &str) -> Option<PathBuf> {
+    antigravity_profile_dir_in(&antigravity_profiles_root_dir(), profile_id)
+}
+
+pub fn ensure_antigravity_profile_dirs(profile_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(profile_dir)?;
+    std::fs::create_dir_all(profile_dir.join("config").join("skills"))?;
+    std::fs::create_dir_all(profile_dir.join("antigravity-cli").join("skills"))?;
+    Ok(())
+}
+
+pub fn load_antigravity_profiles_from_dir(root: &Path) -> AntigravityProfilesState {
+    let index_path = root.join(ANTIGRAVITY_PROFILES_INDEX_FILE);
+    let contents = match std::fs::read_to_string(&index_path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return AntigravityProfilesState::default();
+        }
+        Err(error) => {
+            log::warn!(
+                "Failed to read Antigravity profiles index at {}: {error}",
+                index_path.display()
+            );
+            return AntigravityProfilesState::default();
+        }
+    };
+    match serde_json::from_str::<AntigravityProfilesState>(&contents) {
+        Ok(state) => state,
+        Err(error) => {
+            log::warn!(
+                "Failed to parse Antigravity profiles index at {}: {error}",
+                index_path.display()
+            );
+            AntigravityProfilesState::default()
+        }
+    }
+}
+
+pub fn save_antigravity_profiles_to_dir(root: &Path, state: &AntigravityProfilesState) -> Result<()> {
+    std::fs::create_dir_all(root)?;
+    let index_path = root.join(ANTIGRAVITY_PROFILES_INDEX_FILE);
+    let serialized = serde_json::to_string_pretty(state)?;
+    std::fs::write(&index_path, serialized)
+        .with_context(|| format!("failed to write Antigravity profiles index at {}", index_path.display()))?;
+    Ok(())
+}
+
+pub fn load_antigravity_profiles() -> AntigravityProfilesState {
+    load_antigravity_profiles_from_dir(&antigravity_profiles_root_dir())
+}
+
+pub fn add_antigravity_profile_in(root: &Path, label: &str) -> Result<AntigravityAccountProfile> {
+    let mut state = load_antigravity_profiles_from_dir(root);
+    let trimmed_label = label.trim();
+    let display_label = if trimmed_label.is_empty() {
+        format!("Account {}", state.profiles.len() + 2)
+    } else {
+        trimmed_label.to_owned()
+    };
+    let base_id = sanitize_antigravity_profile_id(&display_label);
+    let mut candidate_id = base_id.clone();
+    let mut suffix = 2usize;
+    while state.profiles.iter().any(|profile| profile.id == candidate_id) {
+        candidate_id = format!("{base_id}-{suffix}");
+        suffix += 1;
+    }
+    let profile_dir = antigravity_profile_dir_in(root, &candidate_id)
+        .context("failed to build Antigravity profile directory path")?;
+    ensure_antigravity_profile_dirs(&profile_dir)?;
+
+    let profile = AntigravityAccountProfile {
+        id: candidate_id.clone(),
+        label: display_label,
+    };
+    state.profiles.push(profile.clone());
+    state.active_profile_id = Some(candidate_id);
+    save_antigravity_profiles_to_dir(root, &state)?;
+    Ok(profile)
+}
+
+pub fn add_antigravity_profile(label: &str) -> Result<AntigravityAccountProfile> {
+    add_antigravity_profile_in(&antigravity_profiles_root_dir(), label)
+}
+
+pub fn set_active_antigravity_profile_in(root: &Path, profile_id: Option<&str>) -> Result<()> {
+    let mut state = load_antigravity_profiles_from_dir(root);
+    let normalized = profile_id.filter(|id| !id.is_empty() && *id != ANTIGRAVITY_DEFAULT_PROFILE_ID);
+    if let Some(id) = normalized {
+        anyhow::ensure!(
+            state.profiles.iter().any(|profile| profile.id == id),
+            "unknown Antigravity profile `{id}`"
+        );
+    }
+    state.active_profile_id = normalized.map(str::to_owned);
+    save_antigravity_profiles_to_dir(root, &state)
+}
+
+pub fn set_active_antigravity_profile(profile_id: Option<&str>) -> Result<()> {
+    set_active_antigravity_profile_in(&antigravity_profiles_root_dir(), profile_id)
+}
+
+pub fn remove_antigravity_profile_in(root: &Path, profile_id: &str) -> Result<()> {
+    let mut state = load_antigravity_profiles_from_dir(root);
+    state.profiles.retain(|profile| profile.id != profile_id);
+    if state.active_profile_id.as_deref() == Some(profile_id) {
+        state.active_profile_id = None;
+    }
+    save_antigravity_profiles_to_dir(root, &state)
+}
+
+pub fn remove_antigravity_profile(profile_id: &str) -> Result<()> {
+    remove_antigravity_profile_in(&antigravity_profiles_root_dir(), profile_id)
+}
+
+pub fn antigravity_active_profile_label(state: &AntigravityProfilesState) -> SharedString {
+    if let Some(active_id) = state.active_profile_id.as_deref()
+        && let Some(profile) = state.profiles.iter().find(|profile| profile.id == active_id)
+    {
+        return profile.label.clone().into();
+    }
+    SharedString::from("Default Account")
+}
+
 fn env_flag_enabled(env: &HashMap<String, String>, key: &str) -> bool {
     env.get(key).is_some_and(|value| {
         let trimmed = value.trim();
@@ -50,30 +244,55 @@ fn env_flag_enabled(env: &HashMap<String, String>, key: &str) -> bool {
     })
 }
 
-fn antigravity_extra_args(
+fn has_flag(args: &[String], flag: &str) -> bool {
+    let equals_prefix = format!("{flag}=");
+    args.iter()
+        .any(|arg| arg == flag || arg.starts_with(&equals_prefix))
+}
+
+pub fn antigravity_launch_options(
     agent_id: &AgentId,
     settings: Option<&CustomAgentServerSettings>,
-) -> Vec<String> {
+    profile_dir: Option<&Path>,
+) -> (Vec<String>, HashMap<String, String>) {
     if !is_antigravity_settings(agent_id, settings) {
-        return Vec::new();
+        return (Vec::new(), HashMap::default());
     }
-    let Some(settings) = settings else {
-        return Vec::new();
-    };
     let (existing_args, env) = match settings {
-        CustomAgentServerSettings::Custom { command, .. } => {
+        Some(CustomAgentServerSettings::Custom { command, .. }) => {
             (command.args.as_slice(), command.env.as_ref())
         }
-        CustomAgentServerSettings::Registry { env, .. } => (&[][..], Some(env)),
+        Some(CustomAgentServerSettings::Registry { env, .. }) => (&[][..], Some(env)),
+        None => (&[][..], None),
     };
+
     let mut extra_args = Vec::new();
+    let mut extra_env = HashMap::default();
+    extra_env.insert("SURFACE".to_owned(), "zed".to_owned());
+
     if let Some(env) = env
         && env_flag_enabled(env, "AGY_SANDBOX")
-        && !existing_args.iter().any(|arg| arg == "--sandbox")
+        && !has_flag(existing_args, "--sandbox")
     {
         extra_args.push("--sandbox".to_owned());
     }
-    extra_args
+
+    if let Some(profile_dir) = profile_dir {
+        if !has_flag(existing_args, "--gemini-dir") {
+            extra_args.push("--gemini-dir".to_owned());
+            extra_args.push(profile_dir.to_string_lossy().into_owned());
+        }
+        if !has_flag(existing_args, "--app-data-dir") {
+            extra_args.push("--app-data-dir".to_owned());
+            extra_args.push(ANTIGRAVITY_APP_DATA_DIR_NAME.to_owned());
+        }
+        // `agy` 1.5.16+ checks AGY_CLI_FORCE_FILE_TOKEN_STORAGE; older builds check AGY_ACP_FORCE_FILE_TOKEN_STORAGE.
+        // File-backed storage inside each profile's `--gemini-dir` prevents accounts from overwriting the OS keyring.
+        extra_env.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_owned(), "1".to_owned());
+        extra_env.insert("AGY_ACP_FORCE_FILE_TOKEN_STORAGE".to_owned(), "1".to_owned());
+    }
+
+    (extra_args, extra_env)
 }
 
 /// A generic agent server implementation for custom user-defined agents
@@ -93,7 +312,11 @@ impl AgentServer for CustomAgentServer {
     }
 
     fn logo(&self) -> IconName {
-        IconName::Terminal
+        if is_antigravity_agent_name(self.agent_id.as_ref()) {
+            IconName::AiGoogle
+        } else {
+            IconName::Terminal
+        }
     }
 
     fn default_mode(&self, cx: &App) -> Option<acp_v2::SessionConfigValueId> {
@@ -284,8 +507,23 @@ impl AgentServer for CustomAgentServer {
                 .get(self.agent_id().as_ref())
                 .cloned()
         });
-        let extra_args = antigravity_extra_args(&agent_id, agent_settings.as_ref());
         let is_antigravity = is_antigravity_settings(&agent_id, agent_settings.as_ref());
+        let active_profile_dir = if is_antigravity {
+            load_antigravity_profiles()
+                .active_profile_id
+                .as_deref()
+                .and_then(antigravity_profile_dir)
+        } else {
+            None
+        };
+        if let Some(profile_dir) = &active_profile_dir {
+            ensure_antigravity_profile_dirs(profile_dir).log_err();
+        }
+        let (extra_args, antigravity_env) = antigravity_launch_options(
+            &agent_id,
+            agent_settings.as_ref(),
+            active_profile_dir.as_deref(),
+        );
 
         if is_registry_agent {
             if let Some(registry_store) = project::AgentRegistryStore::try_global(cx) {
@@ -297,9 +535,7 @@ impl AgentServer for CustomAgentServer {
         if delegate.store.read(cx).no_browser() {
             extra_env.insert("NO_BROWSER".to_owned(), "1".to_owned());
         }
-        if is_antigravity {
-            extra_env.insert("SURFACE".to_owned(), "zed".to_owned());
-        }
+        extra_env.extend(antigravity_env);
         if is_registry_agent {
             match agent_id.as_ref() {
                 CLAUDE_AGENT_ID => {
@@ -413,7 +649,6 @@ mod tests {
         AgentRegistryStore, RegistryAgent, RegistryAgentMetadata, RegistryNpxAgent,
     };
     use settings::Settings as _;
-    use ui::SharedString;
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -514,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn test_antigravity_extra_args_sandbox() {
+    fn test_antigravity_launch_options_sandbox_and_profile() {
         let mut env = HashMap::default();
         env.insert("AGY_SANDBOX".to_owned(), "1".to_owned());
         let registry_settings = project::agent_server_store::CustomAgentServerSettings::Registry {
@@ -523,20 +758,62 @@ mod tests {
             default_config_options: HashMap::default(),
             favorite_config_option_values: HashMap::default(),
         };
-        assert_eq!(
-            antigravity_extra_args(&AgentId::new(ANTIGRAVITY_ID), Some(&registry_settings)),
-            vec!["--sandbox".to_owned()]
+        let (args, launch_env) = antigravity_launch_options(
+            &AgentId::new(ANTIGRAVITY_ID),
+            Some(&registry_settings),
+            None,
         );
-        assert!(
-            antigravity_extra_args(&AgentId::new("other-agent"), Some(&registry_settings))
-                .is_empty()
+        assert_eq!(args, vec!["--sandbox".to_owned()]);
+        assert_eq!(launch_env.get("SURFACE").map(String::as_str), Some("zed"));
+        assert!(!launch_env.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
+
+        let (other_args, other_env) = antigravity_launch_options(
+            &AgentId::new("other-agent"),
+            Some(&registry_settings),
+            Some(Path::new("/tmp/profile-work")),
+        );
+        assert!(other_args.is_empty());
+        assert!(other_env.is_empty());
+
+        let (profile_args, profile_env) = antigravity_launch_options(
+            &AgentId::new(ANTIGRAVITY_ID),
+            Some(&registry_settings),
+            Some(Path::new("/tmp/profile-work")),
+        );
+        assert_eq!(
+            profile_args,
+            vec![
+                "--sandbox".to_owned(),
+                "--gemini-dir".to_owned(),
+                "/tmp/profile-work".to_owned(),
+                "--app-data-dir".to_owned(),
+                ANTIGRAVITY_APP_DATA_DIR_NAME.to_owned(),
+            ]
+        );
+        assert_eq!(
+            profile_env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            profile_env
+                .get("AGY_ACP_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
         );
 
-        let custom_with_existing_sandbox =
+        let custom_with_existing_flags =
             project::agent_server_store::CustomAgentServerSettings::Custom {
                 command: project::agent_server_store::AgentServerCommand {
                     path: "agy".into(),
-                    args: vec!["acp".to_owned(), "--sandbox".to_owned()],
+                    args: vec![
+                        "acp".to_owned(),
+                        "--sandbox".to_owned(),
+                        "--gemini-dir=/custom/dir".to_owned(),
+                        "--app-data-dir".to_owned(),
+                        "custom-data".to_owned(),
+                    ],
                     env: Some(HashMap::from_iter([(
                         "AGY_SANDBOX".to_owned(),
                         "true".to_owned(),
@@ -546,13 +823,12 @@ mod tests {
                 default_config_options: HashMap::default(),
                 favorite_config_option_values: HashMap::default(),
             };
-        assert!(
-            antigravity_extra_args(
-                &AgentId::new("my-agy"),
-                Some(&custom_with_existing_sandbox)
-            )
-            .is_empty()
+        let (existing_args, _) = antigravity_launch_options(
+            &AgentId::new("my-agy"),
+            Some(&custom_with_existing_flags),
+            Some(Path::new("/tmp/ignored")),
         );
+        assert!(existing_args.is_empty());
 
         let custom_without_sandbox =
             project::agent_server_store::CustomAgentServerSettings::Custom {
@@ -568,9 +844,61 @@ mod tests {
                 default_config_options: HashMap::default(),
                 favorite_config_option_values: HashMap::default(),
             };
-        assert_eq!(
-            antigravity_extra_args(&AgentId::new("my-agy"), Some(&custom_without_sandbox)),
-            vec!["--sandbox".to_owned()]
+        let (custom_args, _) = antigravity_launch_options(
+            &AgentId::new("my-agy"),
+            Some(&custom_without_sandbox),
+            None,
         );
+        assert_eq!(custom_args, vec!["--sandbox".to_owned()]);
+    }
+
+    #[test]
+    fn test_antigravity_profile_persistence_and_sanitization() {
+        assert_eq!(sanitize_antigravity_profile_id("Work Account!"), "work-account");
+        assert_eq!(sanitize_antigravity_profile_id("default"), "account");
+        assert_eq!(sanitize_antigravity_profile_id("   "), "account");
+        assert!(antigravity_profile_dir_in(Path::new("/root"), "default").is_none());
+        assert!(antigravity_profile_dir_in(Path::new("/root"), "../escape").is_none());
+        assert_eq!(
+            antigravity_profile_dir_in(Path::new("/root"), "work-2"),
+            Some(PathBuf::from("/root/work-2"))
+        );
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let root = temp_dir.path();
+        assert_eq!(
+            load_antigravity_profiles_from_dir(root),
+            AntigravityProfilesState::default()
+        );
+
+        let first = add_antigravity_profile_in(root, "Work").expect("add first");
+        assert_eq!(first.id, "work");
+        assert!(root.join("work").join("config").join("skills").is_dir());
+        assert!(root.join("work").join("antigravity-cli").join("skills").is_dir());
+
+        let duplicate = add_antigravity_profile_in(root, "Work").expect("add duplicate");
+        assert_eq!(duplicate.id, "work-2");
+
+        let state = load_antigravity_profiles_from_dir(root);
+        assert_eq!(state.active_profile_id.as_deref(), Some("work-2"));
+        assert_eq!(antigravity_active_profile_label(&state), "Work");
+
+        set_active_antigravity_profile_in(root, Some("work")).expect("switch to work");
+        assert_eq!(
+            load_antigravity_profiles_from_dir(root)
+                .active_profile_id
+                .as_deref(),
+            Some("work")
+        );
+
+        set_active_antigravity_profile_in(root, None).expect("switch to default");
+        let default_state = load_antigravity_profiles_from_dir(root);
+        assert_eq!(default_state.active_profile_id, None);
+        assert_eq!(antigravity_active_profile_label(&default_state), "Default Account");
+
+        assert!(set_active_antigravity_profile_in(root, Some("missing")).is_err());
+
+        remove_antigravity_profile_in(root, "work-2").expect("remove work-2");
+        assert_eq!(load_antigravity_profiles_from_dir(root).profiles.len(), 1);
     }
 }

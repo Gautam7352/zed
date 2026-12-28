@@ -105,6 +105,41 @@ use workspace::{
     notifications::NotifyTaskExt as _,
 };
 
+fn is_antigravity_agent_id_in(agent_id: &AgentId, cx: &App) -> bool {
+    let agent_settings = cx
+        .try_global::<SettingsStore>()
+        .and_then(|store| store.get::<AllAgentServersSettings>(None).get(agent_id.as_ref()));
+    agent_servers::is_antigravity_settings(agent_id, agent_settings)
+}
+
+fn antigravity_sandbox_enabled(agent_id: &AgentId, cx: &App) -> bool {
+    let Some(agent_settings) = cx
+        .try_global::<SettingsStore>()
+        .and_then(|store| store.get::<AllAgentServersSettings>(None).get(agent_id.as_ref()))
+    else {
+        return false;
+    };
+    match agent_settings {
+        project::agent_server_store::CustomAgentServerSettings::Custom { command, .. } => {
+            command.args.iter().any(|arg| arg == "--sandbox")
+                || command
+                    .env
+                    .as_ref()
+                    .and_then(|env| env.get("AGY_SANDBOX"))
+                    .is_some_and(|value| {
+                        let trimmed = value.trim();
+                        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+                    })
+        }
+        project::agent_server_store::CustomAgentServerSettings::Registry { env, .. } => env
+            .get("AGY_SANDBOX")
+            .is_some_and(|value| {
+                let trimmed = value.trim();
+                trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+            }),
+    }
+}
+
 struct AgentAccountLabels {
     status: watch::Receiver<Option<acp_v2::AuthStatusResponse>>,
     _updates: Task<()>,
@@ -4508,7 +4543,7 @@ impl AgentPanel {
             cx.subscribe_in(
                 &tv,
                 window,
-                |this, _view, event: &AcpThreadViewEvent, _window, cx| match event {
+                |this, _view, event: &AcpThreadViewEvent, window, cx| match event {
                     AcpThreadViewEvent::Interacted => {
                         let Some(thread_id) = this.active_thread_id(cx) else {
                             return;
@@ -4528,9 +4563,462 @@ impl AgentPanel {
                         this.remove_retained_thread(&thread_id);
                         cx.emit(AgentPanelEvent::ThreadInteracted { thread_id });
                     }
+                    AcpThreadViewEvent::SwitchAntigravityProfile(profile_id) => {
+                        if let Some(agent_id) = this.active_antigravity_agent_id(cx) {
+                            this.switch_antigravity_profile(
+                                &agent_id,
+                                profile_id.as_deref(),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    AcpThreadViewEvent::AddAntigravityProfile => {
+                        if let Some(agent_id) = this.active_antigravity_agent_id(cx) {
+                            this.add_antigravity_profile_and_open(&agent_id, window, cx);
+                        }
+                    }
+                    AcpThreadViewEvent::ReauthenticateAntigravity => {
+                        if let Some(agent_id) = this.active_antigravity_agent_id(cx) {
+                            this.reauthenticate_antigravity(&agent_id, window, cx);
+                        }
+                    }
                 },
             )
         })
+    }
+
+    fn active_antigravity_agent_id(&self, cx: &App) -> Option<AgentId> {
+        if matches!(self.visible_surface(), VisibleSurface::Terminal(_)) {
+            return None;
+        }
+        if let Some(conversation_view) = self.active_conversation_view()
+            && let Some(thread) = conversation_view.read(cx).root_thread(cx)
+        {
+            let agent_id = thread.read(cx).connection().agent_id();
+            if is_antigravity_agent_id_in(&agent_id, cx) {
+                return Some(agent_id);
+            }
+        }
+        if let Agent::Custom { id } = &self.selected_agent
+            && is_antigravity_agent_id_in(id, cx)
+        {
+            return Some(id.clone());
+        }
+        None
+    }
+
+    fn active_antigravity_account_label(
+        &self,
+        profiles_state: &agent_servers::AntigravityProfilesState,
+        cx: &App,
+    ) -> SharedString {
+        if let Some(mut status_rx) = self
+            .active_conversation_view()
+            .and_then(|view| view.read(cx).agent_auth_status())
+            && let Some(status) = status_rx.borrow().as_ref()
+            && let Some(account) = status
+                .accounts
+                .iter()
+                .find(|account| account.active == Some(true))
+        {
+            if let Some(email) = account.email.as_deref().filter(|email| !email.is_empty()) {
+                return email.to_owned().into();
+            }
+            if !account.label.is_empty() {
+                return account.label.clone().into();
+            }
+        }
+        agent_servers::antigravity_active_profile_label(profiles_state)
+    }
+
+    fn restart_and_open_antigravity_thread(
+        &mut self,
+        agent_id: &AgentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_open_project(cx) {
+            return;
+        }
+        let agent = Agent::Custom {
+            id: agent_id.clone(),
+        };
+        let server = agent.server(self.fs.clone(), self.thread_store.clone());
+        self.set_selected_agent_and_persist(agent.clone(), cx);
+        self.connection_store.update(cx, |store, cx| {
+            store.restart_connection(agent.clone(), server, cx);
+        });
+        if let Some(draft) = self.draft_thread.clone() {
+            if self.draft_has_content(&draft, cx) {
+                let draft_id = draft.read(cx).thread_id;
+                self.draft_thread = None;
+                self._draft_editor_observation = None;
+                self.insert_retained_thread(draft_id, draft, cx);
+            } else {
+                let old_draft_id = draft.read(cx).thread_id;
+                ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                    store.delete(old_draft_id, cx);
+                });
+                self.draft_thread = None;
+                self._draft_editor_observation = None;
+            }
+        }
+        self.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+        cx.notify();
+    }
+
+    fn show_antigravity_toast(&self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let message = message.into();
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                let toast = StatusToast::new(message, cx, |this, _cx| {
+                    this.icon(
+                        Icon::new(IconName::AiGoogle)
+                            .size(IconSize::Small)
+                            .color(Color::Accent),
+                    )
+                    .dismiss_button(true)
+                });
+                workspace.toggle_status_toast(toast, cx);
+            });
+        }
+    }
+
+    fn switch_antigravity_profile(
+        &mut self,
+        agent_id: &AgentId,
+        profile_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = agent_servers::set_active_antigravity_profile(profile_id) {
+            self.show_antigravity_toast(format!("Failed to switch profile: {error}"), cx);
+            return;
+        }
+        self.restart_and_open_antigravity_thread(agent_id, window, cx);
+    }
+
+    fn add_antigravity_profile_and_open(
+        &mut self,
+        agent_id: &AgentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match agent_servers::add_antigravity_profile("") {
+            Ok(profile) => {
+                self.show_antigravity_toast(
+                    format!(
+                        "Created profile \"{}\". Sign in once to save this Google account.",
+                        profile.label
+                    ),
+                    cx,
+                );
+                self.restart_and_open_antigravity_thread(agent_id, window, cx);
+            }
+            Err(error) => {
+                self.show_antigravity_toast(format!("Failed to create profile: {error}"), cx);
+            }
+        }
+    }
+
+    fn remove_active_antigravity_profile(
+        &mut self,
+        agent_id: &AgentId,
+        profile_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = agent_servers::remove_antigravity_profile(profile_id) {
+            self.show_antigravity_toast(format!("Failed to remove profile: {error}"), cx);
+            return;
+        }
+        self.show_antigravity_toast("Removed profile and switched to Default Account.", cx);
+        self.restart_and_open_antigravity_thread(agent_id, window, cx);
+    }
+
+    fn reauthenticate_antigravity(
+        &mut self,
+        agent_id: &AgentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(conversation_view) = self.active_conversation_view()
+            && conversation_view.read(cx).supports_logout()
+            && let Some(thread) = conversation_view.read(cx).root_thread(cx)
+        {
+            let connection = thread.read(cx).connection().clone();
+            let logout_task = connection.logout(cx);
+            let agent_id = agent_id.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                if let Err(error) = logout_task.await {
+                    log::warn!("Antigravity logout failed before re-login: {error}");
+                }
+                this.update_in(cx, |this, window, cx| {
+                    this.restart_and_open_antigravity_thread(&agent_id, window, cx);
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        self.restart_and_open_antigravity_thread(agent_id, window, cx);
+        if let Some(conversation_view) = self.active_conversation_view()
+            && let Some(thread_view) = conversation_view.read(cx).root_thread_view()
+        {
+            thread_view.update(cx, |thread_view, cx| {
+                thread_view.submit_quick_prompt("/login", window, cx);
+            });
+        }
+    }
+
+    fn toggle_antigravity_sandbox(&mut self, agent_id: &AgentId, cx: &mut Context<Self>) {
+        let next_enabled = !antigravity_sandbox_enabled(agent_id, cx);
+        let agent_key = agent_id.0.to_string();
+        update_settings_file(self.fs.clone(), cx, move |settings, _cx| {
+            let entry = settings
+                .agent_servers
+                .get_or_insert_default()
+                .entry(agent_key.clone())
+                .or_insert_with(agent_servers::default_registry_agent_settings);
+            let env = match entry {
+                settings::CustomAgentServerSettings::Custom { env, .. }
+                | settings::CustomAgentServerSettings::Registry { env, .. } => env,
+            };
+            if next_enabled {
+                env.insert("AGY_SANDBOX".to_owned(), "1".to_owned());
+            } else {
+                env.remove("AGY_SANDBOX");
+            }
+        });
+        let message = if next_enabled {
+            "Antigravity sandbox turned on. Reload Agent or switch accounts to apply."
+        } else {
+            "Antigravity sandbox turned off. Reload Agent or switch accounts to apply."
+        };
+        self.show_antigravity_toast(message, cx);
+        cx.notify();
+    }
+
+    fn render_antigravity_account_menu(
+        &self,
+        agent_id: &AgentId,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let profiles_state = agent_servers::load_antigravity_profiles();
+        let active_label = self.active_antigravity_account_label(&profiles_state, cx);
+        let active_profile_id = profiles_state.active_profile_id.clone();
+        let profiles = profiles_state.profiles;
+        let sandbox_enabled = antigravity_sandbox_enabled(agent_id, cx);
+        let panel = cx.entity().downgrade();
+        let agent_id = agent_id.clone();
+
+        let trigger = Button::new("antigravity_account_menu_btn", active_label)
+            .start_icon(
+                Icon::new(IconName::UserCheck)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .label_size(LabelSize::Small)
+            .style(ButtonStyle::Subtle);
+
+        PopoverMenu::new("antigravity_account_menu")
+            .trigger_with_tooltip(
+                trigger,
+                Tooltip::text("Google Account & Antigravity Quick Menu"),
+            )
+            .anchor(Anchor::TopRight)
+            .menu(move |window, cx| {
+                let profiles = profiles.clone();
+                let active_profile_id = active_profile_id.clone();
+                let panel = panel.clone();
+                let agent_id = agent_id.clone();
+                Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
+                    menu = menu.header("Google Accounts").item(
+                        ContextMenuEntry::new("Default Account")
+                            .when(active_profile_id.is_none(), |entry| entry.icon(IconName::Check))
+                            .handler({
+                                let panel = panel.clone();
+                                let agent_id = agent_id.clone();
+                                move |window, cx| {
+                                    panel
+                                        .update(cx, |panel, cx| {
+                                            panel.switch_antigravity_profile(
+                                                &agent_id, None, window, cx,
+                                            );
+                                        })
+                                        .ok();
+                                }
+                            }),
+                    );
+
+                    for profile in &profiles {
+                        let is_active = active_profile_id.as_deref() == Some(profile.id.as_str());
+                        let profile_id = profile.id.clone();
+                        menu = menu.item(
+                            ContextMenuEntry::new(profile.label.clone())
+                                .when(is_active, |entry| entry.icon(IconName::Check))
+                                .handler({
+                                    let panel = panel.clone();
+                                    let agent_id = agent_id.clone();
+                                    move |window, cx| {
+                                        panel
+                                            .update(cx, |panel, cx| {
+                                                panel.switch_antigravity_profile(
+                                                    &agent_id,
+                                                    Some(&profile_id),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .ok();
+                                    }
+                                }),
+                        );
+                    }
+
+                    menu = menu
+                        .separator()
+                        .item(
+                            ContextMenuEntry::new("Add Google Account Profile\u{2026}")
+                                .icon(IconName::Plus)
+                                .handler({
+                                    let panel = panel.clone();
+                                    let agent_id = agent_id.clone();
+                                    move |window, cx| {
+                                        panel
+                                            .update(cx, |panel, cx| {
+                                                panel.add_antigravity_profile_and_open(
+                                                    &agent_id, window, cx,
+                                                );
+                                            })
+                                            .ok();
+                                    }
+                                }),
+                        )
+                        .item(
+                            ContextMenuEntry::new("Switch / Re-login Current Account\u{2026}")
+                                .icon(IconName::RotateCcw)
+                                .handler({
+                                    let panel = panel.clone();
+                                    let agent_id = agent_id.clone();
+                                    move |window, cx| {
+                                        panel
+                                            .update(cx, |panel, cx| {
+                                                panel.reauthenticate_antigravity(
+                                                    &agent_id, window, cx,
+                                                );
+                                            })
+                                            .ok();
+                                    }
+                                }),
+                        );
+
+                    if let Some(removable_id) = active_profile_id.clone() {
+                        menu = menu.item(
+                            ContextMenuEntry::new("Remove Active Profile")
+                                .icon(IconName::Trash)
+                                .handler({
+                                    let panel = panel.clone();
+                                    let agent_id = agent_id.clone();
+                                    move |window, cx| {
+                                        panel
+                                            .update(cx, |panel, cx| {
+                                                panel.remove_active_antigravity_profile(
+                                                    &agent_id,
+                                                    &removable_id,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .ok();
+                                    }
+                                }),
+                        );
+                    }
+
+                    let (sandbox_label, sandbox_icon) = if sandbox_enabled {
+                        ("Sandbox: On", IconName::Lock)
+                    } else {
+                        ("Sandbox: Off", IconName::LockOff)
+                    };
+
+                    menu.separator()
+                        .header("Antigravity")
+                        .item(
+                            ContextMenuEntry::new("Check Quota (/usage)")
+                                .icon(IconName::SignalHigh)
+                                .handler({
+                                    let panel = panel.clone();
+                                    move |window, cx| {
+                                        panel
+                                            .update(cx, |panel, cx| {
+                                                if let Some(conversation_view) =
+                                                    panel.active_conversation_view()
+                                                    && let Some(thread_view) =
+                                                        conversation_view.read(cx).root_thread_view()
+                                                {
+                                                    thread_view.update(cx, |thread_view, cx| {
+                                                        thread_view.submit_quick_prompt(
+                                                            "/usage", window, cx,
+                                                        );
+                                                    });
+                                                }
+                                            })
+                                            .ok();
+                                    }
+                                }),
+                        )
+                        .item(
+                            ContextMenuEntry::new(sandbox_label)
+                                .icon(sandbox_icon)
+                                .handler({
+                                    let panel = panel.clone();
+                                    let agent_id = agent_id.clone();
+                                    move |_, cx| {
+                                        panel
+                                            .update(cx, |panel, cx| {
+                                                panel.toggle_antigravity_sandbox(&agent_id, cx);
+                                            })
+                                            .ok();
+                                    }
+                                }),
+                        )
+                        .item(
+                            ContextMenuEntry::new("Log in from Terminal (SSH)\u{2026}")
+                                .icon(IconName::Terminal)
+                                .handler({
+                                    let panel = panel.clone();
+                                    move |window, cx| {
+                                        panel
+                                            .update(cx, |panel, cx| {
+                                                let started = panel
+                                                    .active_conversation_view()
+                                                    .cloned()
+                                                    .is_some_and(|conversation_view| {
+                                                        conversation_view.update(
+                                                            cx,
+                                                            |conversation_view, cx| {
+                                                                conversation_view
+                                                                    .start_terminal_auth_if_available(
+                                                                        window, cx,
+                                                                    )
+                                                            },
+                                                        )
+                                                    });
+                                                if !started {
+                                                    panel.show_antigravity_toast(
+                                                        "Terminal login isn't available on this connection yet. Wait for Antigravity to finish connecting.",
+                                                        cx,
+                                                    );
+                                                }
+                                            })
+                                            .ok();
+                                    }
+                                }),
+                        )
+                }))
+            })
     }
 
     fn migrate_agent_server_from_extensions(&mut self, id: Arc<str>, cx: &mut Context<Self>) {
@@ -6131,6 +6619,8 @@ impl AgentPanel {
 
                                 if let Some(icon_path) = icon_path {
                                     entry = entry.custom_icon_svg(icon_path);
+                                } else if is_antigravity_agent_id_in(&item.id, cx) {
+                                    entry = entry.icon(IconName::AiGoogle);
                                 } else {
                                     entry = entry.icon(IconName::Sparkle);
                                 }
@@ -6196,8 +6686,12 @@ impl AgentPanel {
             .unwrap_or(false);
 
         let has_custom_icon = selected_agent_custom_icon.is_some();
+        let active_antigravity_id = self.active_antigravity_agent_id(cx);
         let selected_agent_builtin_icon = if showing_terminal {
             Some(IconName::Terminal)
+        } else if matches!(&self.selected_agent, Agent::Custom { id } if is_antigravity_agent_id_in(id, cx))
+        {
+            Some(IconName::AiGoogle)
         } else {
             self.selected_agent.icon()
         };
@@ -6281,7 +6775,12 @@ impl AgentPanel {
             .justify_between();
 
         let empty_thread_title = matches!(mode, ToolbarMode::EmptyThread).then(|| {
-            Label::new(format!("New {} Thread", selected_agent_label))
+            let title = if active_antigravity_id.is_some() {
+                SharedString::from("Antigravity")
+            } else {
+                SharedString::from(format!("New {} Thread", selected_agent_label))
+            };
+            Label::new(title)
                 .color(Color::Muted)
                 .truncate()
                 .into_any_element()
@@ -6314,6 +6813,10 @@ impl AgentPanel {
                     thread_view.update(cx, |thread_view, cx| thread_view.render_sandbox_status(cx))
                 });
 
+            let antigravity_account_menu = active_antigravity_id
+                .as_ref()
+                .map(|agent_id| self.render_antigravity_account_menu(agent_id, cx));
+
             base_container
                 .child(
                     h_flex()
@@ -6336,6 +6839,7 @@ impl AgentPanel {
                         .h_full()
                         .flex_none()
                         .gap_1()
+                        .children(antigravity_account_menu)
                         .children(sandbox_status)
                         .when(can_create_entries, |this| this.child(new_thread_menu))
                         .child(full_screen_button)
@@ -6356,7 +6860,7 @@ impl AgentPanel {
     }
 
     fn should_render_trial_end_upsell(&self, cx: &mut Context<Self>) -> bool {
-        if TrialEndUpsell::dismissed(cx) {
+        if TrialEndUpsell::dismissed(cx) || self.active_antigravity_agent_id(cx).is_some() {
             return false;
         }
 
