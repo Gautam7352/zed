@@ -396,6 +396,7 @@ dependencies = [
  "indoc",
  "language_model",
  "log",
+ "paths",
  "project",
  "release_channel",
  "remote",

@@ -324,6 +324,9 @@ impl RenderOnce for GeneratingSpinnerElement {
 
 pub enum AcpThreadViewEvent {
     Interacted,
+    SwitchAntigravityProfile(Option<String>),
+    AddAntigravityProfile,
+    ReauthenticateAntigravity,
 }
 
 impl EventEmitter<AcpThreadViewEvent> for ThreadView {}
@@ -3204,10 +3207,236 @@ impl ThreadView {
         removed
     }
 
-    fn toggle_queue_entry_steer(&mut self, id: QueueEntryId, cx: &mut Context<Self>) {
+    pub(crate) fn is_antigravity_thread(&self, cx: &App) -> bool {
+        let agent_id = self.thread.read(cx).connection().agent_id();
+        let settings = cx
+            .try_global::<SettingsStore>()
+            .map(|store| store.get::<project::agent_server_store::AllAgentServersSettings>(None));
+        let agent_settings = settings.and_then(|all| all.get(agent_id.as_ref()));
+        agent_servers::is_antigravity_settings(&agent_id, agent_settings)
+    }
+
+    fn supports_steer(&self, cx: &App) -> bool {
+        self.as_native_thread(cx).is_some() || self.is_antigravity_thread(cx)
+    }
+
+    pub(crate) fn submit_quick_prompt(
+        &mut self,
+        prompt: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_handle = self.message_editor.focus_handle(cx);
+        self.message_editor.update(cx, |editor, cx| {
+            editor.set_message(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                    prompt.to_owned(),
+                ))],
+                window,
+                cx,
+            );
+        });
+        focus_handle.focus(window, cx);
+        if self.thread.read(cx).status() != ThreadStatus::Generating {
+            self.send(window, cx);
+        }
+    }
+
+    fn insert_workflow_command(
+        &mut self,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_handle = self.message_editor.focus_handle(cx);
+        let text = format!("{command} ");
+        self.message_editor.update(cx, |editor, cx| {
+            editor.set_message(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text))],
+                window,
+                cx,
+            );
+        });
+        focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn render_antigravity_quick_workflows(&self, cx: &Context<Self>) -> impl IntoElement {
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_1()
+            .pb_1()
+            .child(
+                Button::new("antigravity_workflow_plan", "/plan")
+                    .start_icon(
+                        Icon::new(IconName::FileDoc)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .tooltip(Tooltip::text(
+                        "Draft a step-by-step plan before making changes",
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.insert_workflow_command("/plan", window, cx);
+                    })),
+            )
+            .child(
+                Button::new("antigravity_workflow_grill", "/grill-me")
+                    .start_icon(
+                        Icon::new(IconName::Chat)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .tooltip(Tooltip::text(
+                        "Align on design decisions with an interactive interview",
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.insert_workflow_command("/grill-me", window, cx);
+                    })),
+            )
+            .child(
+                Button::new("antigravity_workflow_goal", "/goal")
+                    .start_icon(
+                        Icon::new(IconName::CheckDouble)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .tooltip(Tooltip::text(
+                        "Work thoroughly until the goal is fully achieved",
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.insert_workflow_command("/goal", window, cx);
+                    })),
+            )
+            .child(
+                Button::new("antigravity_workflow_usage", "/usage")
+                    .start_icon(
+                        Icon::new(IconName::SignalHigh)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .tooltip(Tooltip::text("Check Antigravity quota and usage"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit_quick_prompt("/usage", window, cx);
+                    })),
+            )
+    }
+
+    fn render_antigravity_switch_account_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let profiles_state = agent_servers::load_antigravity_profiles();
+        let active_profile_id = profiles_state.active_profile_id.clone();
+        let profiles = profiles_state.profiles;
+        let view = cx.entity().downgrade();
+
+        PopoverMenu::new("quota_switch_antigravity_account")
+            .trigger(
+                Button::new(
+                    "quota_switch_antigravity_account_btn",
+                    "Switch Google Account",
+                )
+                .start_icon(Icon::new(IconName::UserCheck).size(IconSize::XSmall))
+                .label_size(LabelSize::Small)
+                .style(ButtonStyle::Tinted(TintColor::Accent)),
+            )
+            .anchor(gpui::Anchor::BottomLeft)
+            .menu(move |window, cx| {
+                let profiles = profiles.clone();
+                let active_profile_id = active_profile_id.clone();
+                let view = view.clone();
+                Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
+                    menu = menu.header("Switch Google Account").item(
+                        ContextMenuEntry::new("Default Account")
+                            .when(active_profile_id.is_none(), |entry| entry.icon(IconName::Check))
+                            .handler({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |_, cx| {
+                                        cx.emit(AcpThreadViewEvent::SwitchAntigravityProfile(None));
+                                    })
+                                    .ok();
+                                }
+                            }),
+                    );
+
+                    for profile in &profiles {
+                        let is_active = active_profile_id.as_deref() == Some(profile.id.as_str());
+                        let profile_id = profile.id.clone();
+                        menu = menu.item(
+                            ContextMenuEntry::new(profile.label.clone())
+                                .when(is_active, |entry| entry.icon(IconName::Check))
+                                .handler({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |_, cx| {
+                                            cx.emit(AcpThreadViewEvent::SwitchAntigravityProfile(
+                                                Some(profile_id.clone()),
+                                            ));
+                                        })
+                                        .ok();
+                                    }
+                                }),
+                        );
+                    }
+
+                    menu.separator()
+                        .item(
+                            ContextMenuEntry::new("Add Google Account Profile\u{2026}")
+                                .icon(IconName::Plus)
+                                .handler({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |_, cx| {
+                                            cx.emit(AcpThreadViewEvent::AddAntigravityProfile);
+                                        })
+                                        .ok();
+                                    }
+                                }),
+                        )
+                        .item(
+                            ContextMenuEntry::new("Re-login Current Account\u{2026}")
+                                .icon(IconName::RotateCcw)
+                                .handler({
+                                    let view = view.clone();
+                                    move |_, cx| {
+                                        view.update(cx, |_, cx| {
+                                            cx.emit(AcpThreadViewEvent::ReauthenticateAntigravity);
+                                        })
+                                        .ok();
+                                    }
+                                }),
+                        )
+                }))
+            })
+    }
+
+    fn toggle_queue_entry_steer(
+        &mut self,
+        id: QueueEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.message_queue.toggle_steer(id);
         self.sync_queue_flag_to_native_thread(cx);
-        cx.notify();
+        let should_redirect_now = self.is_antigravity_thread(cx)
+            && self.thread.read(cx).status() == ThreadStatus::Generating
+            && self
+                .message_queue
+                .entry_by_id(id)
+                .is_some_and(|entry| entry.steer);
+        if should_redirect_now {
+            self.send_queued_message_now(id, window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub fn sync_queue_flag_to_native_thread(&self, cx: &mut Context<Self>) {
@@ -5918,6 +6147,9 @@ impl ThreadView {
                                 )
                             }),
                     )
+                    .when(self.is_antigravity_thread(cx) && !has_messages, |this| {
+                        this.child(self.render_antigravity_quick_workflows(cx))
+                    })
                     .child(
                         h_flex()
                             .w_full()
@@ -6073,6 +6305,15 @@ impl ThreadView {
     ) -> impl IntoElement {
         let focus_handle = self.message_editor.focus_handle(cx);
 
+        let is_antigravity = self.is_antigravity_thread(cx);
+        let tooltip_description = if is_antigravity {
+            "Redirect Antigravity mid-task with this message on the active session. \
+             When off, queued messages wait for the current turn to finish."
+        } else {
+            "Interrupt the agent at its next step to send this message. \
+             When off, queued messages wait for the agent to finish."
+        };
+
         Button::new(("steer", index), "Steer")
             .label_size(LabelSize::Small)
             .toggle_state(steer_on)
@@ -6083,17 +6324,9 @@ impl ThreadView {
                         .map(|kb| kb.size(rems_from_px(12_f32))),
                 )
             })
-            .tooltip(move |_window, cx| {
-                Tooltip::with_meta(
-                    "Steer",
-                    None,
-                    "Interrupt the agent at its next step to send this message. \
-                     When off, queued messages wait for the agent to finish.",
-                    cx,
-                )
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_queue_entry_steer(entry_id, cx);
+            .tooltip(move |_window, cx| Tooltip::with_meta("Steer", None, tooltip_description, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_queue_entry_steer(entry_id, window, cx);
             }))
     }
 
@@ -6107,7 +6340,7 @@ impl ThreadView {
 
         let queue_len = self.message_queue.len();
         let can_fast_track = self.message_queue.can_fast_track();
-        let is_native = self.as_native_thread(cx).is_some();
+        let supports_steer = self.supports_steer(cx);
 
         v_flex()
             .id("message_queue_list")
@@ -6177,7 +6410,7 @@ impl ThreadView {
                                         );
                                     })),
                             )
-                            .when(is_native, |row| {
+                            .when(supports_steer, |row| {
                                 row.child(self.render_queue_steer_button(
                                     entry_id, index, is_next, steer_on, cx,
                                 ))
@@ -6251,7 +6484,7 @@ impl ThreadView {
                                         );
                                     })),
                             )
-                            .when(is_native, |row| {
+                            .when(supports_steer, |row| {
                                 row.child(self.render_queue_steer_button(
                                     entry_id, index, is_next, steer_on, cx,
                                 ))
@@ -13235,7 +13468,30 @@ impl ThreadView {
                 self.render_error_callout("Request Failed", message.clone(), true, false, cx)
             }
             ThreadError::QuotaExceeded { message } => {
-                self.render_error_callout("Usage Limit Reached", message.clone(), true, true, cx)
+                if self.is_antigravity_thread(cx) {
+                    let switch_menu = self.render_antigravity_switch_account_menu(cx);
+                    let usage_button = Button::new("check_antigravity_usage", "Check Quota")
+                        .label_size(LabelSize::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_thread_error(cx);
+                            this.submit_quick_prompt("/usage", window, cx);
+                        }));
+                    Callout::new()
+                        .severity(Severity::Error)
+                        .icon(IconName::XCircle)
+                        .title("Usage Limit Reached")
+                        .description(message.clone())
+                        .actions_slot(
+                            h_flex()
+                                .gap_1()
+                                .child(switch_menu)
+                                .child(usage_button)
+                                .child(self.create_copy_button(message.clone())),
+                        )
+                        .dismiss_action(self.dismiss_error_button(cx))
+                } else {
+                    self.render_error_callout("Usage Limit Reached", message.clone(), true, true, cx)
+                }
             }
             ThreadError::MaxOutputTokens => self.render_error_callout(
                 "Output Limit Reached",
@@ -14655,12 +14911,12 @@ impl Render for ThreadView {
                 }
             }))
             .on_action(
-                cx.listener(|this, _: &ToggleSteerFirstQueuedMessage, _, cx| {
-                    if this.as_native_thread(cx).is_none() {
+                cx.listener(|this, _: &ToggleSteerFirstQueuedMessage, window, cx| {
+                    if !this.supports_steer(cx) {
                         return;
                     }
                     if let Some(id) = this.message_queue.first_id() {
-                        this.toggle_queue_entry_steer(id, cx);
+                        this.toggle_queue_entry_steer(id, window, cx);
                     }
                 }),
             )
