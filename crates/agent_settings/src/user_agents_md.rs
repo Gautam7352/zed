@@ -127,12 +127,23 @@ fn spawn_watcher(
         // but for AGENTS.md a raw read error is the only signal we get.
         while let Some(raw) = rx.next().await {
             let trimmed = raw.trim();
-            let new_state = if !trimmed.is_empty() {
-                UserAgentsMdState::Loaded(SharedString::from(trimmed.to_string()))
-            } else if let Some(error) = probe_read_error(fs.as_ref(), paths::agents_file()).await {
+            let read_error = if trimmed.is_empty() {
+                probe_read_error(fs.as_ref(), paths::agents_file()).await
+            } else {
+                None
+            };
+            let antigravity_rules = load_antigravity_global_rules(fs.as_ref()).await;
+            let new_state = if let Some(error) = read_error {
                 UserAgentsMdState::Error(error)
             } else {
-                UserAgentsMdState::Empty
+                match (trimmed.is_empty(), antigravity_rules) {
+                    (false, Some(extra)) => UserAgentsMdState::Loaded(SharedString::from(format!(
+                        "{trimmed}\n\n### Antigravity Global Rules\n\n{extra}"
+                    ))),
+                    (false, None) => UserAgentsMdState::Loaded(SharedString::from(trimmed.to_string())),
+                    (true, Some(extra)) => UserAgentsMdState::Loaded(SharedString::from(extra)),
+                    (true, None) => UserAgentsMdState::Empty,
+                }
             };
 
             cx.update(|cx| {
@@ -143,6 +154,61 @@ fn spawn_watcher(
             });
         }
     })
+}
+
+pub fn should_auto_include_rule_markdown(content: &str) -> bool {
+    let Some(rest) = content.strip_prefix("---") else {
+        return true;
+    };
+    let Some((frontmatter, _)) = rest.split_once("\n---") else {
+        return true;
+    };
+    for line in frontmatter.lines() {
+        let trimmed = line.trim();
+        if let Some(value) = trimmed.strip_prefix("trigger:") {
+            let value = value.trim().trim_matches('"').trim_matches('\'');
+            return value == "always_on" || value.is_empty();
+        }
+    }
+    true
+}
+
+async fn load_antigravity_global_rules(fs: &dyn Fs) -> Option<String> {
+    let gemini_dir = paths::home_dir().join(".gemini");
+    let mut sections = Vec::new();
+
+    for candidate in [
+        gemini_dir.join("GEMINI.md"),
+        gemini_dir.join("config").join("GEMINI.md"),
+    ] {
+        if let Ok(content) = fs.load(&candidate).await {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                sections.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let rules_dir = gemini_dir.join("config").join("rules");
+    if let Ok(mut entries) = fs.read_dir(&rules_dir).await {
+        let mut rule_paths = Vec::new();
+        while let Some(Ok(path)) = entries.next().await {
+            if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+                rule_paths.push(path);
+            }
+        }
+        rule_paths.sort();
+        for rule_path in rule_paths {
+            if let Ok(content) = fs.load(&rule_path).await {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() && should_auto_include_rule_markdown(trimmed) {
+                    sections.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 
 async fn probe_read_error(fs: &dyn Fs, path: &std::path::Path) -> Option<SharedString> {
@@ -259,6 +325,56 @@ mod tests {
                     .as_deref(),
                 Some("second"),
             );
+        });
+    }
+
+    #[test]
+    fn filters_rule_trigger_frontmatter() {
+        assert!(should_auto_include_rule_markdown("plain rule"));
+        assert!(should_auto_include_rule_markdown(
+            "---\ntrigger: always_on\n---\nbody"
+        ));
+        assert!(should_auto_include_rule_markdown(
+            "---\ntrigger: \"always_on\"\n---\nbody"
+        ));
+        assert!(!should_auto_include_rule_markdown(
+            "---\ntrigger: model_decision\n---\nbody"
+        ));
+        assert!(!should_auto_include_rule_markdown(
+            "---\ntrigger: manual\n---\nbody"
+        ));
+    }
+
+    #[gpui::test]
+    async fn loads_antigravity_global_rules(cx: &mut TestAppContext) {
+        let (fs, _history) = init_test(cx).await;
+        let gemini_dir = paths::home_dir().join(".gemini");
+        let rules_dir = gemini_dir.join("config").join("rules");
+        fs.create_dir(&rules_dir).await.unwrap();
+        fs.insert_file(&gemini_dir.join("GEMINI.md"), b"global gemini rule".to_vec())
+            .await;
+        fs.insert_file(
+            &rules_dir.join("01-always.md"),
+            b"---\ntrigger: always_on\n---\nalways included".to_vec(),
+        )
+        .await;
+        fs.insert_file(
+            &rules_dir.join("02-manual.md"),
+            b"---\ntrigger: manual\n---\nskipped".to_vec(),
+        )
+        .await;
+        fs.insert_file(paths::agents_file(), b"zed personal rule".to_vec())
+            .await;
+
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let content = UserAgentsMd::global(cx)
+                .and_then(|md| md.content().cloned())
+                .expect("expected combined rules");
+            assert!(content.starts_with("zed personal rule"));
+            assert!(content.contains("global gemini rule"));
+            assert!(content.contains("always included"));
+            assert!(!content.contains("skipped"));
         });
     }
 }

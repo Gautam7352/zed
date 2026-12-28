@@ -38,10 +38,11 @@ use acp_thread::{
 };
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_skills::{
-    AGENTS_DIR_NAME, MAX_SKILL_DESCRIPTIONS_SIZE, MAX_SKILL_FILE_SIZE, ProjectSkillGroup,
+    MAX_SKILL_DESCRIPTIONS_SIZE, MAX_SKILL_FILE_SIZE, PROJECT_AGENTS_DIR_NAMES, ProjectSkillGroup,
     SKILL_FILE_NAME, Skill, SkillIndex, SkillLoadError, SkillLoadWarning, SkillScopeId,
-    SkillSource, SkillSummary, builtin_skills, global_skills_dir, load_skills_from_directory,
-    parse_skill_frontmatter, project_skills_relative_path, read_skill_body_from_content,
+    SkillSource, SkillSummary, builtin_skills, global_skills_dirs, load_skills_from_directory,
+    parse_skill_frontmatter, project_skills_relative_path, project_skills_relative_paths,
+    read_skill_body_from_content,
 };
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -593,16 +594,26 @@ static RULES_FILE_REL_PATHS: LazyLock<Vec<Arc<RelPath>>> = LazyLock::new(|| {
         .collect()
 });
 
-static AGENTS_PREFIX: LazyLock<Option<Arc<RelPath>>> = LazyLock::new(|| {
-    RelPath::from_unix_str(AGENTS_DIR_NAME)
-        .ok()
-        .map(|path| path.into_arc())
+static AGENTS_PREFIXES: LazyLock<Vec<Arc<RelPath>>> = LazyLock::new(|| {
+    PROJECT_AGENTS_DIR_NAMES
+        .iter()
+        .filter_map(|name| {
+            RelPath::from_unix_str(name)
+                .ok()
+                .map(|path| path.into_arc())
+        })
+        .collect()
 });
 
-static SKILLS_PREFIX: LazyLock<Option<Arc<RelPath>>> = LazyLock::new(|| {
-    RelPath::from_unix_str(project_skills_relative_path())
-        .ok()
-        .map(|path| path.into_arc())
+static SKILLS_PREFIXES: LazyLock<Vec<Arc<RelPath>>> = LazyLock::new(|| {
+    project_skills_relative_paths()
+        .iter()
+        .filter_map(|name| {
+            RelPath::from_unix_str(name)
+                .ok()
+                .map(|path| path.into_arc())
+        })
+        .collect()
 });
 
 struct ProjectSkillFile {
@@ -635,55 +646,53 @@ async fn expand_project_skills_directories(
     worktree: &Entity<Worktree>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    let agents_dir = RelPath::from_unix_str(AGENTS_DIR_NAME)?;
-    let Some(skills_prefix) = SKILLS_PREFIX.as_ref() else {
-        return Ok(());
-    };
+    for agents_dir in AGENTS_PREFIXES.iter() {
+        expand_worktree_directory(worktree, agents_dir, cx).await?;
+    }
+    for skills_prefix in SKILLS_PREFIXES.iter() {
+        expand_worktree_directory(worktree, skills_prefix, cx).await?;
 
-    expand_worktree_directory(worktree, agents_dir, cx).await?;
-    expand_worktree_directory(worktree, skills_prefix, cx).await?;
-
-    let skill_dirs = worktree.update(cx, |worktree, _cx| {
-        worktree
-            .child_entries(skills_prefix)
-            .filter(|entry| entry.is_dir())
-            .map(|entry| entry.path.clone())
-            .collect::<Vec<_>>()
-    });
-    for skill_dir in skill_dirs {
-        expand_worktree_directory(worktree, &skill_dir, cx).await?;
+        let skill_dirs = worktree.update(cx, |worktree, _cx| {
+            worktree
+                .child_entries(skills_prefix)
+                .filter(|entry| entry.is_dir())
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>()
+        });
+        for skill_dir in skill_dirs {
+            expand_worktree_directory(worktree, &skill_dir, cx).await?;
+        }
     }
 
     Ok(())
 }
 
 fn project_skill_files_from_worktree(worktree: &Worktree) -> Vec<ProjectSkillFile> {
-    let Some(skills_prefix) = SKILLS_PREFIX.as_ref() else {
-        return Vec::new();
-    };
     let Ok(skill_file_name) = RelPath::from_unix_str(SKILL_FILE_NAME) else {
         return Vec::new();
     };
 
     let mut skill_files = Vec::new();
-    for skill_dir in worktree.child_entries(skills_prefix) {
-        if !skill_dir.is_dir() {
-            continue;
-        }
+    for skills_prefix in SKILLS_PREFIXES.iter() {
+        for skill_dir in worktree.child_entries(skills_prefix) {
+            if !skill_dir.is_dir() {
+                continue;
+            }
 
-        let relative_path = skill_dir.path.join(skill_file_name);
-        let Some(skill_file) = worktree.entry_for_path(&relative_path) else {
-            continue;
-        };
-        if !skill_file.is_file() || skill_file.is_fifo {
-            continue;
-        }
+            let relative_path = skill_dir.path.join(skill_file_name);
+            let Some(skill_file) = worktree.entry_for_path(&relative_path) else {
+                continue;
+            };
+            if !skill_file.is_file() || skill_file.is_fifo {
+                continue;
+            }
 
-        skill_files.push(ProjectSkillFile {
-            display_path: worktree.absolutize(&relative_path),
-            relative_path: relative_path.into(),
-            size: skill_file.size,
-        });
+            skill_files.push(ProjectSkillFile {
+                display_path: worktree.absolutize(&relative_path),
+                relative_path: relative_path.into(),
+                size: skill_file.size,
+            });
+        }
     }
 
     skill_files.sort_by(|a, b| {
@@ -776,9 +785,14 @@ impl NativeAgent {
     }
 
     async fn run_skills_scan(this: WeakEntity<Self>, fs: Arc<dyn Fs>, cx: &mut AsyncApp) {
-        let skills_dir = global_skills_dir();
-        if !fs.is_dir(&skills_dir).await {
-            // Skills directory doesn't exist; revert state so the next
+        let mut existing_dirs = Vec::new();
+        for skills_dir in global_skills_dirs() {
+            if fs.is_dir(&skills_dir).await {
+                existing_dirs.push(skills_dir);
+            }
+        }
+        if existing_dirs.is_empty() {
+            // No skills directory exists; revert state so the next
             // user trigger retries.
             let _ = this.update(cx, |this, _cx| {
                 this.skills_state = SkillsState::Idle;
@@ -786,16 +800,17 @@ impl NativeAgent {
             return;
         }
 
-        // Skills directory exists. Start a watch and trigger a refresh
-        // of every project's context so the freshly-discovered skills
-        // get loaded.
+        // At least one skills directory exists. Start a watch for each and
+        // trigger a refresh of every project's context so the freshly-discovered
+        // skills get loaded.
         let _ = this.update(cx, |this, cx| {
-            cx.spawn({
-                let fs = fs.clone();
-                let skills_dir = skills_dir.clone();
-                async move |this, cx| Self::run_skills_watch(this, fs, skills_dir, cx).await
-            })
-            .detach();
+            for skills_dir in existing_dirs {
+                cx.spawn({
+                    let fs = fs.clone();
+                    async move |this, cx| Self::run_skills_watch(this, fs, skills_dir, cx).await
+                })
+                .detach();
+            }
             this.skills_state = SkillsState::Watching;
             this.refresh_projects_with_local_global_skills(cx);
         });
@@ -1221,15 +1236,30 @@ impl NativeAgent {
         let global_skills_task = if global_skills_are_remote(project.read(cx)) {
             load_remote_global_skills(project, cx)
         } else {
-            let global_skills_dir = global_skills_dir();
+            let skills_dirs = global_skills_dirs();
             let global_skills_fs = fs.clone();
             cx.background_spawn(async move {
-                load_skills_from_directory(
-                    &global_skills_fs,
-                    &global_skills_dir,
-                    SkillSource::Global,
-                )
-                .await
+                let mut results = Vec::new();
+                let mut seen_names = HashSet::default();
+                for skills_dir in skills_dirs {
+                    for result in load_skills_from_directory(
+                        &global_skills_fs,
+                        &skills_dir,
+                        SkillSource::Global,
+                    )
+                    .await
+                    {
+                        match result {
+                            Ok(skill) => {
+                                if seen_names.insert(skill.name.clone()) {
+                                    results.push(Ok(skill));
+                                }
+                            }
+                            Err(error) => results.push(Err(error)),
+                        }
+                    }
+                }
+                results
             })
         };
 
@@ -1448,43 +1478,93 @@ impl NativeAgent {
     ) -> Option<Task<Result<RulesFileContext>>> {
         let worktree = worktree.read(cx);
         let worktree_id = worktree.id();
-        let selected_rules_file = RULES_FILE_REL_PATHS
+        let mut worktree_rule_paths: Vec<(bool, Arc<RelPath>)> = RULES_FILE_REL_PATHS
             .iter()
             .filter_map(|name| {
                 worktree
                     .entry_for_path(name)
                     .filter(|entry| entry.is_file() && !entry.is_fifo)
-                    .map(|entry| entry.path.clone())
+                    .map(|entry| (false, entry.path.clone()))
             })
-            .next();
+            .next()
+            .into_iter()
+            .collect();
 
-        // Note that Cline supports `.clinerules` being a directory, but that is not currently
-        // supported. This doesn't seem to occur often in GitHub repositories.
-        selected_rules_file.map(|path_in_worktree| {
-            let project_path = ProjectPath {
-                worktree_id,
-                path: path_in_worktree.clone(),
+        let mut antigravity_rule_paths = Vec::new();
+        for prefix in AGENTS_PREFIXES.iter() {
+            let Ok(rules_segment) = RelPath::from_unix_str("rules") else {
+                continue;
             };
-            let buffer_task =
-                project.update(cx, |project, cx| project.open_buffer(project_path, cx));
-            let rope_task = cx.spawn(async move |cx| {
+            let rules_dir = prefix.join(rules_segment);
+            for entry in worktree.child_entries(&rules_dir) {
+                if entry.is_file()
+                    && !entry.is_fifo
+                    && entry.path.extension() == Some("md")
+                {
+                    antigravity_rule_paths.push(entry.path.clone());
+                }
+            }
+        }
+        antigravity_rule_paths.sort_by(|a, b| a.as_unix_str().cmp(b.as_unix_str()));
+        worktree_rule_paths.extend(
+            antigravity_rule_paths
+                .into_iter()
+                .map(|path| (true, path)),
+        );
+
+        let primary_path = worktree_rule_paths.first()?.1.clone();
+        let buffer_tasks: Vec<_> = worktree_rule_paths
+            .into_iter()
+            .enumerate()
+            .map(|(index, (is_antigravity_rule, path))| {
+                let project_path = ProjectPath {
+                    worktree_id,
+                    path,
+                };
+                let task =
+                    project.update(cx, |project, cx| project.open_buffer(project_path, cx));
+                (index == 0, is_antigravity_rule, task)
+            })
+            .collect();
+
+        let rope_task = cx.spawn(async move |cx| {
+            let mut primary_entry_id = None;
+            let mut ropes = Vec::with_capacity(buffer_tasks.len());
+            for (is_primary, is_antigravity_rule, buffer_task) in buffer_tasks {
                 let buffer = buffer_task.await?;
                 let (project_entry_id, rope) = buffer.read_with(cx, |buffer, cx| {
                     let project_entry_id = buffer.entry_id(cx).context("buffer has no file")?;
                     anyhow::Ok((project_entry_id, buffer.as_rope().clone()))
                 })?;
-                anyhow::Ok((project_entry_id, rope))
-            });
-            // Build a string from the rope on a background thread.
-            cx.background_spawn(async move {
-                let (project_entry_id, rope) = rope_task.await?;
-                anyhow::Ok(RulesFileContext {
-                    path_in_worktree,
-                    text: rope.to_string().trim().to_string(),
-                    project_entry_id: project_entry_id.to_usize(),
-                })
+                if is_primary {
+                    primary_entry_id = Some(project_entry_id);
+                }
+                ropes.push((is_antigravity_rule, rope));
+            }
+            anyhow::Ok((primary_entry_id.context("missing primary rules entry")?, ropes))
+        });
+
+        Some(cx.background_spawn(async move {
+            let (project_entry_id, ropes) = rope_task.await?;
+            let mut sections = Vec::new();
+            for (is_antigravity_rule, rope) in ropes {
+                let text = rope.to_string();
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !is_antigravity_rule
+                    || agent_settings::should_auto_include_rule_markdown(trimmed)
+                {
+                    sections.push(trimmed.to_string());
+                }
+            }
+            anyhow::Ok(RulesFileContext {
+                path_in_worktree: primary_path,
+                text: sections.join("\n\n"),
+                project_entry_id: project_entry_id.to_usize(),
             })
-        })
+        }))
     }
 
     fn handle_thread_title_updated(
@@ -1552,9 +1632,9 @@ impl NativeAgent {
                     RULES_FILE_REL_PATHS
                         .iter()
                         .any(|rules_path| path_ref == rules_path.as_ref())
-                        || AGENTS_PREFIX
-                            .as_ref()
-                            .is_some_and(|prefix| path_ref.starts_with(prefix))
+                        || AGENTS_PREFIXES
+                            .iter()
+                            .any(|prefix| path_ref.starts_with(prefix))
                 }) {
                     state.project_context_needs_refresh.send(()).ok();
                 }

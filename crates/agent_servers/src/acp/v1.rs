@@ -31,7 +31,7 @@ use futures::channel::mpsc;
 use futures::future::Shared;
 use futures::{Future, FutureExt as _};
 use project::agent_server_store::{
-    AgentServerStore, AllAgentServersSettings, ResolvedAgentServerCommand,
+    AgentServerCommand, AgentServerStore, AllAgentServersSettings, ResolvedAgentServerCommand,
 };
 use project::context_server_store::ContextServerConfiguration;
 use project::{AgentId, Project};
@@ -52,7 +52,10 @@ use acp_thread::{AcpThread, LoadError, TerminalProviderEvent};
 use terminal::TerminalBuilder;
 use terminal::terminal_settings::{AlternateScroll, CursorShape};
 
-use crate::{CURSOR_ID, GEMINI_ID};
+use crate::{
+    ANTIGRAVITY_OAUTH_PERSONAL_METHOD_ID, ANTIGRAVITY_TERMINAL_LOGIN_METHOD_ID, CURSOR_ID,
+    GEMINI_ID, is_antigravity_agent_name,
+};
 
 pub const GEMINI_TERMINAL_AUTH_METHOD_ID: &str = "spawn-gemini-cli";
 const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
@@ -711,6 +714,7 @@ impl AcpConnection {
             .map(|info| SharedString::from(info.name.clone()))
             // Otherwise, just use the name
             .unwrap_or_else(|| agent_id.0.clone());
+        let agent_name = agent_info.as_ref().map(|info| info.name.clone());
         let agent_version = agent_info
             .and_then(|info| (!info.version.is_empty()).then(|| SharedString::from(info.version)));
         let agent_supports_delete = response
@@ -753,7 +757,12 @@ impl AcpConnection {
                     .meta(meta),
             )]
         } else {
-            acp_thread::auth_methods::from_v1(response.auth_methods)?
+            resolve_antigravity_auth_methods(
+                &agent_id,
+                agent_name.as_deref(),
+                &original_command,
+                response.auth_methods,
+            )?
         };
         let defaults = AcpConnectionDefaults::new(default_mode, default_config_options);
         let settings_subscription = cx.update({
@@ -1399,6 +1408,91 @@ fn meta_terminal_auth_task(
         terminal_auth.args,
         terminal_auth.env,
     ))
+}
+
+fn is_antigravity_connection(
+    agent_id: &AgentId,
+    agent_name: Option<&str>,
+    command: &AgentServerCommand,
+) -> bool {
+    is_antigravity_agent_name(agent_id.as_ref())
+        || agent_name.is_some_and(is_antigravity_agent_name)
+        || command
+            .path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
+}
+
+fn antigravity_login_args(original_args: &[String]) -> Vec<String> {
+    let mut login_args: Vec<String> = original_args
+        .iter()
+        .filter(|arg| {
+            !matches!(
+                arg.as_str(),
+                "--process-per-session" | "--sandbox" | "--dangerously-skip-permissions"
+            )
+        })
+        .cloned()
+        .collect();
+    if !login_args.iter().any(|arg| arg == "acp") {
+        login_args.insert(0, "acp".to_owned());
+    }
+    if !login_args.iter().any(|arg| arg == "--login") {
+        login_args.push("--login".to_owned());
+    }
+    login_args
+}
+
+fn resolve_antigravity_auth_methods(
+    agent_id: &AgentId,
+    agent_name: Option<&str>,
+    original_command: &AgentServerCommand,
+    raw_auth_methods: Vec<acp::AuthMethod>,
+) -> Result<Vec<acp_v2::AuthMethod>> {
+    let mut auth_methods = acp_thread::auth_methods::from_v1(raw_auth_methods)?;
+    if !is_antigravity_connection(agent_id, agent_name, original_command) {
+        return Ok(auth_methods);
+    }
+
+    if auth_methods.is_empty() {
+        auth_methods.push(acp_v2::AuthMethod::Agent(
+            acp_v2::AuthMethodAgent::new(
+                ANTIGRAVITY_OAUTH_PERSONAL_METHOD_ID,
+                "Continue with Google",
+            )
+            .description(
+                "Sign in with your Google Account to use your Antigravity quota or Gemini Enterprise",
+            ),
+        ));
+    }
+
+    let has_terminal_auth = auth_methods.iter().any(|method| {
+        matches!(method, acp_v2::AuthMethod::Terminal(_))
+            || method
+                .meta()
+                .is_some_and(|meta| meta.contains_key("terminal-auth"))
+    });
+    if !has_terminal_auth {
+        let login_args = antigravity_login_args(&original_command.args);
+        let value = serde_json::json!({
+            "label": "agy acp --login",
+            "command": original_command.path.to_string_lossy(),
+            "args": login_args,
+            "env": original_command.env.clone().unwrap_or_default(),
+        });
+        let meta = acp_v2::Meta::from_iter([("terminal-auth".to_owned(), value)]);
+        auth_methods.push(acp_v2::AuthMethod::Agent(
+            acp_v2::AuthMethodAgent::new(
+                ANTIGRAVITY_TERMINAL_LOGIN_METHOD_ID,
+                "Log in from the terminal",
+            )
+            .description("Sign in with your Google Account by pasting a code in a terminal (works over SSH)")
+            .meta(meta),
+        ));
+    }
+
+    Ok(auth_methods)
 }
 
 impl AgentConnection for AcpConnection {
@@ -6146,6 +6240,82 @@ mod tests {
             .expect_err("unadvertised auth must not use the agent-managed login RPC");
 
         assert_eq!(harness.authenticate_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn antigravity_auth_methods_inject_google_and_terminal_login_fallbacks() {
+        let command = AgentServerCommand {
+            path: "/usr/local/bin/agy".into(),
+            args: vec![
+                "acp".into(),
+                "--process-per-session".into(),
+                "--sandbox".into(),
+            ],
+            env: Some(HashMap::from_iter([("FOO".into(), "bar".into())])),
+        };
+
+        let resolved = resolve_antigravity_auth_methods(
+            &AgentId::new("antigravity-acp"),
+            Some("Antigravity ACP Server"),
+            &command,
+            vec![],
+        )
+        .expect("resolved auth methods");
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].method_id().0.as_ref(), "oauth-personal");
+        assert_eq!(resolved[0].name(), "Continue with Google");
+        assert_eq!(resolved[1].method_id().0.as_ref(), "terminal-login");
+        let terminal_task = meta_terminal_auth_task(
+            &AgentId::new("antigravity-acp"),
+            resolved[1].method_id(),
+            &resolved[1],
+        )
+        .expect("terminal auth task");
+        assert_eq!(terminal_task.command.as_deref(), Some("/usr/local/bin/agy"));
+        assert_eq!(terminal_task.args, vec!["acp", "--login"]);
+        assert_eq!(terminal_task.env.get("FOO").map(String::as_str), Some("bar"));
+
+        let existing = vec![acp::AuthMethod::Agent(acp::AuthMethodAgent::new(
+            "oauth-personal",
+            "Server Google Login",
+        ))];
+        let with_existing = resolve_antigravity_auth_methods(
+            &AgentId::new("custom"),
+            Some("antigravity-acp"),
+            &command,
+            existing,
+        )
+        .expect("resolved with existing");
+        assert_eq!(with_existing.len(), 2);
+        assert_eq!(with_existing[0].name(), "Server Google Login");
+        assert_eq!(with_existing[1].method_id().0.as_ref(), "terminal-login");
+
+        let with_terminal = vec![acp::AuthMethod::Terminal(acp::AuthMethodTerminal::new(
+            "custom-terminal",
+            "Terminal",
+        ))];
+        let preserved = resolve_antigravity_auth_methods(
+            &AgentId::new("antigravity-acp"),
+            None,
+            &command,
+            with_terminal,
+        )
+        .expect("resolved with terminal");
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(preserved[0].method_id().0.as_ref(), "custom-terminal");
+
+        let other = resolve_antigravity_auth_methods(
+            &AgentId::new("other-agent"),
+            Some("Other"),
+            &AgentServerCommand {
+                path: "/usr/bin/other".into(),
+                args: vec![],
+                env: None,
+            },
+            vec![],
+        )
+        .expect("resolved other");
+        assert!(other.is_empty());
     }
 
     #[test]
