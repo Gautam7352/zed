@@ -17,6 +17,12 @@ use util::paths::component_matches_ignore_ascii_case;
 /// First segment of the skills directory path: `.agents`.
 pub const AGENTS_DIR_NAME: &str = ".agents";
 
+/// All workspace agent customization directory names supported by Zed and Antigravity.
+pub const PROJECT_AGENTS_DIR_NAMES: &[&str] = &[AGENTS_DIR_NAME, ".agent", "_agents", "_agent"];
+
+/// Antigravity global configuration root directory name under the user's home directory.
+pub const ANTIGRAVITY_CONFIG_DIR_NAME: &str = ".gemini";
+
 /// Second segment of the skills directory path: `skills`.
 pub const SKILLS_DIR_NAME: &str = "skills";
 
@@ -832,6 +838,19 @@ pub fn global_skills_dir() -> PathBuf {
         .join(SKILLS_DIR_NAME)
 }
 
+/// Returns the Antigravity global skills directory: `~/.gemini/config/skills`.
+pub fn antigravity_global_skills_dir() -> PathBuf {
+    paths::home_dir()
+        .join(ANTIGRAVITY_CONFIG_DIR_NAME)
+        .join("config")
+        .join(SKILLS_DIR_NAME)
+}
+
+/// Returns all global skills directories in precedence order (earlier wins on name conflict).
+pub fn global_skills_dirs() -> Vec<PathBuf> {
+    vec![global_skills_dir(), antigravity_global_skills_dir()]
+}
+
 /// Watches a skills directory and calls `on_change` once per batch of changes,
 /// until `on_change` returns `false` or the events stop. Returns `true` when it
 /// stopped because `skills_dir` itself was removed.
@@ -984,37 +1003,40 @@ pub fn project_skills_relative_path() -> &'static str {
     ".agents/skills"
 }
 
+/// Returns all supported project-local skills relative paths in precedence order.
+pub fn project_skills_relative_paths() -> [&'static str; 4] {
+    [
+        ".agents/skills",
+        ".agent/skills",
+        "_agents/skills",
+        "_agent/skills",
+    ]
+}
+
 /// Returns `true` if `path` looks like it points into an agent skills
-/// directory — i.e. it contains `AGENTS_DIR_NAME` immediately followed by
-/// `SKILLS_DIR_NAME` as two consecutive path components, anywhere in the
-/// path. Comparison is case-insensitive so it agrees with classifiers
-/// that canonicalize against `~/.agents/skills` on case-insensitive
-/// filesystems (macOS/Windows by default).
-///
-/// The path arriving here can be any of:
-///
-///   1. Bare relative-to-worktree-root: `.agents/skills/...`
-///   2. Worktree-name prefixed:         `<worktree>/.agents/skills/...`
-///   3. Absolute:                       `/path/to/worktree/.agents/skills/...`
-///
-/// Any-depth matching has a known cost: a `.agents/skills` directory
-/// nested inside vendored sources (e.g. `vendor/x/.agents/skills/...`)
-/// would also be flagged. We accept that as the safer-failing direction —
-/// an extra confirmation prompt for a vendored file is annoying, while
-/// silently letting the agent overwrite a `.agents/skills` tree the user
-/// didn't expect to be touched is unsafe.
+/// directory — i.e. it contains a supported agent dir (`.agents`, `.agent`,
+/// `_agents`, `_agent`) immediately followed by `skills`, or
+/// `.gemini/config/skills`, anywhere in the path. Comparison is
+/// case-insensitive so it agrees with classifiers that canonicalize against
+/// global skills directories on case-insensitive filesystems.
 pub fn is_agents_skills_path(path: &Path) -> bool {
-    let mut components = path.components().map(|c| c.as_os_str());
-    let Some(mut prev) = components.next() else {
-        return false;
-    };
-    for curr in components {
-        if component_matches_ignore_ascii_case(prev, AGENTS_DIR_NAME)
-            && component_matches_ignore_ascii_case(curr, SKILLS_DIR_NAME)
+    let components: Vec<&std::ffi::OsStr> = path.components().map(|c| c.as_os_str()).collect();
+    for pair in components.windows(2) {
+        if PROJECT_AGENTS_DIR_NAMES
+            .iter()
+            .any(|dir_name| component_matches_ignore_ascii_case(pair[0], dir_name))
+            && component_matches_ignore_ascii_case(pair[1], SKILLS_DIR_NAME)
         {
             return true;
         }
-        prev = curr;
+    }
+    for triple in components.windows(3) {
+        if component_matches_ignore_ascii_case(triple[0], ANTIGRAVITY_CONFIG_DIR_NAME)
+            && component_matches_ignore_ascii_case(triple[1], "config")
+            && component_matches_ignore_ascii_case(triple[2], SKILLS_DIR_NAME)
+        {
+            return true;
+        }
     }
     false
 }
@@ -2320,6 +2342,28 @@ description: A skill with no body content
         assert!(is_agents_skills_path(Path::new(".agents/SKILLS/foo")));
         assert!(is_agents_skills_path(Path::new(
             "project/.AGENTS/SKILLS/foo"
+        )));
+    }
+
+    #[test]
+    fn is_agents_skills_path_antigravity_dirs() {
+        assert!(is_agents_skills_path(Path::new(
+            ".agent/skills/foo/SKILL.md"
+        )));
+        assert!(is_agents_skills_path(Path::new(
+            "_agents/skills/foo/SKILL.md"
+        )));
+        assert!(is_agents_skills_path(Path::new(
+            "_agent/skills/foo/SKILL.md"
+        )));
+        assert!(is_agents_skills_path(Path::new(
+            "/home/user/.gemini/config/skills/foo/SKILL.md"
+        )));
+        assert!(is_agents_skills_path(Path::new(
+            ".GEMINI/Config/Skills/foo/SKILL.md"
+        )));
+        assert!(!is_agents_skills_path(Path::new(
+            "/home/user/.gemini/config/other/foo"
         )));
     }
 
